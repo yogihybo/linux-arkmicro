@@ -258,7 +258,17 @@ U_BOOT_CMD(
  * drivers/bootcount/* framework, which isn't wired into board_r.c for
  * this board anyway (would need the same explicit calls regardless) and
  * whose one persistent backend (bootcount_env.c) is gated behind an
- * upgrade_available flag meant for a different A/B-OTA use case. */
+ * upgrade_available flag meant for a different A/B-OTA use case.
+ *
+ * 2026-11-13: NOT CURRENTLY FUNCTIONAL. The "NAND-backed" persistence
+ * described above assumed an env backend that was never kept: the board
+ * builds with CONFIG_ENV_IS_NOWHERE (CONFIG_ENV_IS_IN_MMC hung the board
+ * before DRAM init and was reverted -- see the defconfig and
+ * docs/DEVICE_TEST_CHECKLIST_2026-07-18.md sec. 82/83), so env_save() stores
+ * nothing, every boot starts from bootcount=0, and this check can never
+ * exceed bootlimit. Harmless as it stands (always returns 0, so autoboot
+ * takes the normal bootusb/bootmmc/nandboot chain), but it provides no
+ * boot-loop protection until bootcount gets a real persistent home. */
 int do_bootcheck(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 {
 	ulong bootcount = env_get_ulong("bootcount", 10, 0);
@@ -567,11 +577,21 @@ U_BOOT_CMD(
 int do_bootusb(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 {
 	struct blk_desc *usb_desc;
+	int ret;
 
 	/* No "[bootusb] starting USB..." line here -- same reasoning as
-	 * do_bootstockusb() above, see its comment. */
+	 * do_bootstockusb() above, see its comment.
+	 *
+	 * 2026-11-13: every failure return below now runs `usb stop` first.
+	 * autoboot falls through to bootmmc/nandboot when bootusb fails (no
+	 * stick, or a non-storage device such as a wired-CarPlay phone in the
+	 * port), and those boot a kernel with U-Boot's musb driver otherwise
+	 * still active -- the exact state boot_from_block_dev()'s own comment
+	 * says makes the kernel's musb-hdrc probe hang. Its success path
+	 * already stops USB itself just before bootz. */
 	if (run_command("usb start", 0) != 0) {
 		printf("[bootusb] usb start failed\n");
+		run_command("usb stop", 0);
 		return 1;
 	}
 
@@ -581,13 +601,17 @@ int do_bootusb(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 	usb_desc = blk_get_devnum_by_type(IF_TYPE_USB, 0);
 	if (!usb_desc || usb_desc->type == DEV_TYPE_UNKNOWN) {
 		printf("[bootusb] no USB mass storage device found -- skipping bootusb\n");
+		run_command("usb stop", 0);
 		return 1;
 	}
 
 	printf("[bootusb] booting kernel+DTB+rootfs from USB stick (usb 0:1), root=%s\n",
 	       env_or_default("usbroot", "/dev/sda2"));
 	run_command("bootlogofile bootlogo_usb.raw", 0);
-	return boot_from_block_dev("usb");
+	ret = boot_from_block_dev("usb");
+	if (ret != 0)
+		run_command("usb stop", 0);  /* fatload failed before the bootz-time usb stop */
+	return ret;
 }
 
 U_BOOT_CMD(
