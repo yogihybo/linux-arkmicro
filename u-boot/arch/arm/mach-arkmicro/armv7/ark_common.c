@@ -27,6 +27,16 @@ void ark_watchdog_start(int time_ms)
 void ark_watchdog_stop(void){
 	rWDT_CR = 0;
 }
+
+/* 2026-11-13: set by the board's boot_from_block_dev() just before bootz
+ * of this project's own kernel, read by arch/arm/lib/bootm.c's
+ * announce_and_cleanup(). When set, the watchdog armed for the kernel
+ * handoff is left running into the kernel (whose ark_wdt driver
+ * reprograms it at probe, ~1s in) instead of being stopped at
+ * "Starting kernel" -- otherwise an early kernel hang was never caught.
+ * Left 0 for every other bootz/bootm (stock kernel via nandboot, uEnv.txt
+ * raw bootz), which keep the original stop-at-handoff behavior. */
+int ark_wdt_keep_on_handoff;
 #endif
 //crc校验从卡或者u盘以及其他设备，用来升级的源数据
 int ark_check_data_from_devide(char *file_name,unsigned int crc_data)

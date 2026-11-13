@@ -304,9 +304,11 @@
  * the prompt for anyone who explicitly wants to test/compare them.
  *
  * 2026-07-31: gained a `bootcheck` gate (ark1668_boot_cmds.c) -- tracks
- * consecutive boots that never confirm success (userspace clears
- * `bootcount` via `fw_setenv bootcount 0` a short while after rcS
- * reaches a stable point, see firmware_overlay/etc/rc.d/rcS). After
+ * consecutive boots that never confirm success (2026-11-13: in a DRAM
+ * record, since the env is never persisted -- userspace clears it with
+ * `devmem` ~30s after boot, see do_bootcheck() and
+ * firmware_overlay_dyn/etc/rc.d/rcS; the generated uEnv.txt calls
+ * `bootcheck && bootmmc` so SD boots are covered too). After
  * `bootlimit` (default 3) consecutive unconfirmed attempts, skips
  * `bootusb` entirely and goes straight to `nandboot` (stock, the most
  * reliable known-good path) instead of retrying the same broken image
