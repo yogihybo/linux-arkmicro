@@ -87,6 +87,8 @@
 #include <part.h>
 #include <console.h>
 
+static void bootrec_write(ulong count);  /* boot-attempt record, see do_bootcheck() */
+
 /* 2026-07-31: watchdog block already used by reset_cpu() (see
  * arch/arm/mach-arkmicro/armv7/reset.c) reused here to arm a real
  * boot-supervision timeout right before jumping into THIS PROJECT'S OWN
@@ -226,8 +228,7 @@ int do_bootnand(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 	 * never written to and treats as the guaranteed-untouched, known-
 	 * good fallback -- see docs/DEVICE_TEST_CHECKLIST_2026-07-18.md
 	 * §79). */
-	env_set_ulong("bootcount", 0);
-	env_save();
+	bootrec_write(0);  /* 2026-11-13: DRAM record, see do_bootcheck() */
 
 	/* 2026-07-31: arm the watchdog here too -- see the "REVERSED" note
 	 * above KERNEL_HANDOFF_WDT_MS/NANDBOOT_WDT_MS for why. 30s (vs 20s
@@ -260,32 +261,93 @@ U_BOOT_CMD(
  * whose one persistent backend (bootcount_env.c) is gated behind an
  * upgrade_available flag meant for a different A/B-OTA use case.
  *
- * 2026-11-13: NOT CURRENTLY FUNCTIONAL. The "NAND-backed" persistence
- * described above assumed an env backend that was never kept: the board
- * builds with CONFIG_ENV_IS_NOWHERE (CONFIG_ENV_IS_IN_MMC hung the board
- * before DRAM init and was reverted -- see the defconfig and
- * docs/DEVICE_TEST_CHECKLIST_2026-07-18.md sec. 82/83), so env_save() stores
- * nothing, every boot starts from bootcount=0, and this check can never
- * exceed bootlimit. Harmless as it stands (always returns 0, so autoboot
- * takes the normal bootusb/bootmmc/nandboot chain), but it provides no
- * boot-loop protection until bootcount gets a real persistent home. */
+ * 2026-11-13: the env-backed persistence described above never worked --
+ * the board builds with CONFIG_ENV_IS_NOWHERE (CONFIG_ENV_IS_IN_MMC hung
+ * the board before DRAM init and was reverted, see the defconfig and
+ * docs/DEVICE_TEST_CHECKLIST_2026-07-18.md sec. 82/83), so env_save()
+ * stored nothing and bootcount restarted every boot. The counter now
+ * lives in a small record in DRAM instead (bootrec_* below):
+ *
+ *  - Every automatic retry this guard exists for is a watchdog (warm)
+ *    reset -- U-Boot's handoff watchdog for an early kernel hang, the
+ *    kernel's own ark_wdt (fed by rcS's `watchdog`) for anything later --
+ *    and DRAM contents normally survive a warm reset. A power-cycle
+ *    loses the record, which is fine: that's a fresh start, not a
+ *    retry loop.
+ *  - Fail-safe by construction: the record carries a magic and an
+ *    inverted copy of the count; anything that doesn't check out
+ *    (power-on garbage, overwritten, retention not holding) reads as
+ *    "no previous attempts". Worst case is today's behavior (no
+ *    fallback), never a spurious one.
+ *  - Userspace clears it once the system is up: rcS writes 0 to
+ *    BOOTREC_ADDR with `devmem` ~30s after boot if custom_ui is running
+ *    (firmware_overlay_dyn/etc/rc.d/rcS). do_bootnand() clears it too.
+ *
+ * BOOTREC_ADDR (0x0EFFF000, just under 240MB) is chosen to be untouched
+ * by everything between this write and rcS's clear: above our kernel's
+ * mem=180M, above U-Boot's own relocation (CONFIG_SYS_MEM_TOP_HIDE keeps
+ * U-Boot below 180MB), outside the OSD1/OSD2 carve-outs
+ * (0x0B400000-0x0C800000, both zeroed/used at boot), below the JPEG
+ * buffer (0x0FC00000), reversingtrack (0x0FD00000) and stock's
+ * 240-256MB LCDC carve-out. Nothing in this kernel addresses
+ * 200-240MB (checked across its DTS and arkmicro drivers).
+ *
+ * Idempotent within one boot: the generated uEnv.txt calls `bootcheck`
+ * from uenvcmd and CONFIG_BOOTCOMMAND calls it again if uenvcmd returns,
+ * so only the first call counts; later calls return the same answer. */
+#define BOOTREC_ADDR	0x0EFFF000
+#define BOOTREC_MAGIC	0x42435452	/* "BCTR" */
+
+struct bootrec {
+	u32 magic;
+	u32 count;
+	u32 count_inv;
+};
+
+static ulong bootrec_read(void)
+{
+	volatile struct bootrec *r = (volatile struct bootrec *)BOOTREC_ADDR;
+
+	if (r->magic == BOOTREC_MAGIC && r->count_inv == ~r->count)
+		return r->count;
+	return 0;
+}
+
+static void bootrec_write(ulong count)
+{
+	volatile struct bootrec *r = (volatile struct bootrec *)BOOTREC_ADDR;
+
+	r->magic = count ? BOOTREC_MAGIC : 0;
+	r->count = count;
+	r->count_inv = ~(u32)count;
+	/* Must reach DRAM now: the next thing that happens may be a watchdog
+	 * reset with this line still dirty in the D-cache. */
+	flush_dcache_range(BOOTREC_ADDR, BOOTREC_ADDR + CONFIG_SYS_CACHELINE_SIZE);
+}
+
 int do_bootcheck(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 {
-	ulong bootcount = env_get_ulong("bootcount", 10, 0);
-	ulong bootlimit = env_get_ulong("bootlimit", 10, 3); /* default 3 */
+	static int done;
+	static int result;
+	ulong bootcount, bootlimit;
 
-	bootcount++;
-	env_set_ulong("bootcount", bootcount);
-	env_save();
+	if (done)
+		return result;
+	done = 1;
+
+	bootcount = bootrec_read() + 1;
+	bootlimit = env_get_ulong("bootlimit", 10, 3); /* default 3 */
+	bootrec_write(bootcount);
+	env_set_ulong("bootcount", bootcount); /* informational only (not persisted) */
 
 	printf("[bootcheck] bootcount=%lu bootlimit=%lu\n", bootcount, bootlimit);
 
 	if (bootlimit && bootcount > bootlimit) {
 		printf("[bootcheck] %lu consecutive unconfirmed boots (limit %lu) "
 		       "-- falling back to nandboot directly\n", bootcount, bootlimit);
-		return 1;
+		result = 1;
 	}
-	return 0;
+	return result;
 }
 
 U_BOOT_CMD(
@@ -442,9 +504,12 @@ U_BOOT_CMD(
 	"bootstockusb\n"
 );
 
+extern int ark_wdt_keep_on_handoff;
+
 static int boot_from_block_dev(const char *iface)
 {
 	char cmd[192];
+	int ret;
 	unsigned long kerneladdr = env_or_default_hex("kerneladdr", 0x1000000);
 	unsigned long dtbaddr = env_or_default_hex("dtbaddr", 0x2000000);
 	const char *kernelfile = env_or_default("kernelfile", "zImage");
@@ -554,10 +619,22 @@ static int boot_from_block_dev(const char *iface)
 
 	/* Watchdog is already armed at the top of this function (2026-08-01)
 	 * -- covers the fatload sequence above too now, not just this final
-	 * jump. Catches a hung/failed jump (bad kernel image, bad DTB, early
-	 * kernel panic before our own ark_wdt driver probes) the same way. */
+	 * jump.
+	 *
+	 * 2026-11-13: the "catches an early kernel hang" part never actually
+	 * held: arch/arm/lib/bootm.c's announce_and_cleanup() stopped this
+	 * same watchdog at "Starting kernel". It's now re-armed with a fresh
+	 * full timeout (the fatloads above used part of the first one) and
+	 * kept running into the kernel; ark_wdt's probe reprograms it ~1s in
+	 * and rcS's `watchdog` feeds it from then on. A hang anywhere before
+	 * that resets the board, and bootcheck's DRAM counter turns repeated
+	 * resets into a nandboot fallback after `bootlimit` attempts. */
+	ark_wdt_arm(KERNEL_HANDOFF_WDT_MS);
+	ark_wdt_keep_on_handoff = 1;
 	sprintf(cmd, "bootz 0x%lx - 0x%lx", kerneladdr, dtbaddr);
-	return run_command(cmd, 0);
+	ret = run_command(cmd, 0);
+	ark_wdt_keep_on_handoff = 0;  /* bootz returned: boot failed, back to normal */
+	return ret;
 }
 
 int do_bootmmc(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])

@@ -73,10 +73,16 @@ __weak void board_quiesce_devices(void)
  *
  * @fake: non-zero to do everything except actually boot
  */
+extern void ark_watchdog_stop(void);
+extern int ark_wdt_keep_on_handoff;
+
 static void announce_and_cleanup(int fake)
 {
-//开始加载内核后关闭watchdog
-	ark_watchdog_stop();
+//开始加载内核后关闭watchdog  (stop the watchdog once the kernel load starts)
+	/* 2026-11-13: except when the board asked to keep it running into its
+	 * own kernel -- see ark_wdt_keep_on_handoff (mach-arkmicro/armv7/ark_common.c). */
+	if (!ark_wdt_keep_on_handoff)
+		ark_watchdog_stop();
 	printf("\nStarting kernel ...%s\n\n", fake ?
 		"(fake run for tracing)" : "");
 	bootstage_mark_name(BOOTSTAGE_ID_BOOTM_HANDOFF, "start_kernel");
