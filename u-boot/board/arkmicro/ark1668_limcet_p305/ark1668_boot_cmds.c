@@ -83,6 +83,8 @@
  */
 
 #include "ark1668_lcd.h"
+#include <blk.h>
+#include <part.h>
 #include <console.h>
 
 /* 2026-07-31: watchdog block already used by reset_cpu() (see
@@ -564,12 +566,24 @@ U_BOOT_CMD(
 
 int do_bootusb(cmd_tbl_t *cmdtp, int flag, int argc, char * const argv[])
 {
+	struct blk_desc *usb_desc;
+
 	/* No "[bootusb] starting USB..." line here -- same reasoning as
 	 * do_bootstockusb() above, see its comment. */
 	if (run_command("usb start", 0) != 0) {
 		printf("[bootusb] usb start failed\n");
 		return 1;
 	}
+
+	/* Only change splash and attempt boot if a real USB mass storage device
+	 * is actually attached. If no storage device exists, return failure
+	 * immediately without touching the display so autoboot falls through. */
+	usb_desc = blk_get_devnum_by_type(IF_TYPE_USB, 0);
+	if (!usb_desc || usb_desc->type == DEV_TYPE_UNKNOWN) {
+		printf("[bootusb] no USB mass storage device found -- skipping bootusb\n");
+		return 1;
+	}
+
 	printf("[bootusb] booting kernel+DTB+rootfs from USB stick (usb 0:1), root=%s\n",
 	       env_or_default("usbroot", "/dev/sda2"));
 	run_command("bootlogofile bootlogo_usb.raw", 0);

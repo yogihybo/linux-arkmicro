@@ -351,8 +351,9 @@
 	 * intermittent boot hang was traced to serial RX line electrical noise,
 	 * mitigated by restricting autoboot interrupt to the spacebar and
 	 * noctrlc. Allows overriding any env var and executing custom commands
-	 * via uenvcmd without recompiling U-Boot. */ \
-	"if fatload mmc 0:1 ${loadaddr} uEnv.txt; then " \
+	 * via uenvcmd without recompiling U-Boot. Retried once defensively against
+	 * transient initial SD card read latency on power-up. */ \
+	"if fatload mmc 0:1 ${loadaddr} uEnv.txt || fatload mmc 0:1 ${loadaddr} uEnv.txt; then " \
 		"echo [uEnv] Loaded environment from uEnv.txt; " \
 		"env import -t ${loadaddr} ${filesize}; " \
 	"fi; " \
@@ -361,7 +362,7 @@
 		"run uenvcmd; " \
 	"fi; " \
 	"if bootcheck; then " \
-		"if bootusb; then true; else run nandboot; fi; " \
+		"if bootusb; then true; elif bootmmc; then true; else run nandboot; fi; " \
 	"else " \
 		"echo [bootcheck] bootlimit exceeded -- going straight to nandboot; " \
 		"run nandboot; " \
