@@ -587,15 +587,15 @@ static int ark1668_lcdfb_set_par(struct fb_info *info)
 
 	/* Disable OSD1 before reconfiguring its address/size/pos/format/
 	 * colorkey below. OSD1 stays continuously enabled/live coming out
-	 * of U-Boot's bootlogo (fdb7660f7), so without this, the 6 register
+	 * of U-Boot's bootlogo (94bc5604b), so without this, the 6 register
 	 * writes in this block happen while the LCDC is actively scanning
 	 * out the buffer they're rewriting -- same class of bug U-Boot's
 	 * own display_bootlogo_file() already found and fixed for itself
-	 * (0b336e63f, "fix bootlogo swap tearing by disabling OSD1 during
-	 * the buffer overwrite"). Tried once before (93bafa33d, 2026-08-07)
-	 * without success and reverted (fe924c160) -- but at the time, a
+	 * (359b31591, "fix bootlogo swap tearing by disabling OSD1 during
+	 * the buffer overwrite"). Tried once before (fd388dd9a, 2026-08-07)
+	 * without success and reverted (d587e9ea9) -- but at the time, a
 	 * separate, much larger bug (lcdclk's early-boot divider stomp,
-	 * fixed in 3842111b0) was still corrupting the picture with an
+	 * fixed in 4711c8ca1) was still corrupting the picture with an
 	 * ~11x-too-fast pixel clock, likely masking whether this fix helped
 	 * at all. Retrying now that the clock bug is fixed: 2026-08-08
 	 * reported a narrower remaining symptom -- a brief blueish colour
@@ -1514,7 +1514,7 @@ static int ark1668_lcdfb_probe(struct platform_device *pdev)
 	 * lines..." printks land at ~0.44-0.46s). 3000ms after THIS
 	 * driver's own probe (~0.37-0.39s) left the pins stuck in stolen
 	 * GPIO mode -- and OSD1 actively displaying U-Boot's bootlogo
-	 * through that whole window, ever since fdb7660f7 made it stay
+	 * through that whole window, ever since 94bc5604b made it stay
 	 * enabled/live instead of blanking -- for nearly 3 real seconds on
 	 * every boot, visible as a red-channel-loss (blueish) colour shift
 	 * on the actual picture (reported 2026-08-09). 1000ms still leaves

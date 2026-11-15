@@ -332,7 +332,7 @@ void ark_display_init(int screen_id)
 	 * boot-stage status feature this fork added, cycling through
 	 * bootlogo.raw/_usb.raw/_sd.raw/_nand.raw as the boot progresses,
 	 * something real stock never does). That function correctly
-	 * disables OSD1 while overwriting its buffer (0b336e63f), but OSD2
+	 * disables OSD1 while overwriting its buffer (359b31591), but OSD2
 	 * -- enabled right here, unconditionally, on every boot -- sits
 	 * underneath it the whole time. This address has never been written
 	 * by anything at this point in boot, so whatever's visible through
