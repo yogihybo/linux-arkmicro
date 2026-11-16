@@ -78,6 +78,7 @@ struct ark_glue {
 	unsigned int usb_softrest_reg_offset;
 	unsigned int usb_softrest_bit_offset;
 	unsigned int usbphy_softrest_bit_offset;
+	struct work_struct	vbus_cycle_work;
 };
 
 
@@ -343,6 +344,8 @@ static int ark_musb_exit(struct musb *musb)
 	if (is_host_enabled(musb))
 		del_timer_sync(&glue->timer);
 
+	cancel_work_sync(&glue->vbus_cycle_work);
+
 	/* delay, to avoid problems with module reload */
 	if (is_host_enabled(musb) && musb->xceiv->otg->default_a) {
 		int	maxdelay = 2;
@@ -372,6 +375,41 @@ static int ark_musb_exit(struct musb *musb)
 	usb_put_phy(musb->xceiv);
 
 	return 0;
+}
+
+/* Power-cycle the port's VBUS: off, 10 ms, back on, then 300 ms so a device
+ * that was already plugged in (e.g. a USB stick present at boot) has time to
+ * power back up and re-initialise before enumeration -- see the comment in
+ * ark_musb_set_mode()'s MUSB_OTG case. Sleeps; process context only. */
+static void ark_musb_vbus_cycle(struct ark_glue *glue)
+{
+	gpio_set_value(glue->gpio_pwr, 0);
+	msleep(10);
+	gpio_set_value(glue->gpio_pwr, 1);
+	msleep(300);
+}
+
+static void ark_musb_vbus_cycle_work(struct work_struct *work)
+{
+	ark_musb_vbus_cycle(container_of(work, struct ark_glue, vbus_cycle_work));
+}
+
+/* ark_musb_set_mode() is called with musb->lock held and IRQs disabled
+ * (spin_lock_irqsave) from musb_recovery_usb_proc(), musb_irq_work()'s OTG
+ * reset and the sysfs "mode" store. The VBUS cycle used to busy-wait there
+ * with mdelay(10) + mdelay(300): ~310 ms with every interrupt off on this
+ * single-core SoC, stalling audio DMA, display vsync and the 1.5 Mbps
+ * Bluetooth UART whenever USB recovery ran. In that case run the cycle from
+ * a work item instead; at probe (IRQs enabled) still wait for it inline. */
+static void ark_musb_start_vbus_cycle(struct ark_glue *glue)
+{
+	if (glue->gpio_pwr < 0)
+		return;
+
+	if (irqs_disabled() || in_interrupt())
+		schedule_work(&glue->vbus_cycle_work);
+	else
+		ark_musb_vbus_cycle(glue);
 }
 
 static int ark_musb_set_mode(struct musb *musb, u8 mode)
@@ -437,12 +475,7 @@ static int ark_musb_set_mode(struct musb *musb, u8 mode)
 
 			musb_writeb(musb->mregs, MUSB_INTRUSBE, 0xf4);
 			musb_writeb(musb->mregs, MUSB_DEVCTL, 0x99);
-			if (gpio_pwr >= 0) {
-				gpio_set_value(gpio_pwr, 0);
-				mdelay(10);
-				gpio_set_value(gpio_pwr, 1);
-				mdelay(300);
-			}
+			ark_musb_start_vbus_cycle(glue);
 			break;
 		case MUSB_PERIPHERAL:
 			dev_info(musb->controller, "switch peripheral: gpio_id=%d gpio_pwr=%d\n", gpio_id, gpio_pwr);
@@ -503,37 +536,33 @@ static int ark_musb_set_mode(struct musb *musb, u8 mode)
 			
 			musb_writeb(musb->mregs, MUSB_INTRUSBE, 0xf4);
 			musb_writeb(musb->mregs, MUSB_DEVCTL, 0x99);
-			if (gpio_pwr >= 0) {
-				gpio_set_value(gpio_pwr, 0);
-				mdelay(10);
-				gpio_set_value(gpio_pwr, 1);
-				/* If a device is already plugged into this port when
-				 * this VBUS power-cycle happens (e.g. a USB stick
-				 * present at boot), it loses power and has to fully
-				 * re-initialize internally before it can respond to
-				 * enumeration again — confirmed on real hardware via
-				 * the stock application's own log, which shows several
-				 * seconds between insertion and the device being
-				 * usable, plus explicit open() retry logic on its side
-				 * for exactly this reason. This function returns right
-				 * after this block with no wait-for-connect check at
-				 * all (see ark_musb_set_vbus() below for the pattern
-				 * this should arguably use instead — a real status-bit
-				 * poll with a timeout — but that needs correctly
-				 * understanding this register's semantics, which
-				 * hasn't been verified). The previous 10ms-then-nothing
-				 * gap was nowhere near enough settle time, and with
-				 * nothing here to keep the port from being probed as
-				 * "connected" too early, the generic USB core's own
-				 * hotplug polling can end up never re-noticing the
-				 * device at all if it wasn't ready yet — matching the
-				 * "device never enumerates on this port no matter how
-				 * long you wait afterward" symptom root-caused this
-				 * session. Give the device real time to power back up
-				 * before this function returns and driver init
-				 * continues. */
-				mdelay(300);
-			}
+			/* If a device is already plugged into this port when
+			 * this VBUS power-cycle happens (e.g. a USB stick
+			 * present at boot), it loses power and has to fully
+			 * re-initialize internally before it can respond to
+			 * enumeration again — confirmed on real hardware via
+			 * the stock application's own log, which shows several
+			 * seconds between insertion and the device being
+			 * usable, plus explicit open() retry logic on its side
+			 * for exactly this reason. This function returns right
+			 * after this block with no wait-for-connect check at
+			 * all (see ark_musb_set_vbus() below for the pattern
+			 * this should arguably use instead — a real status-bit
+			 * poll with a timeout — but that needs correctly
+			 * understanding this register's semantics, which
+			 * hasn't been verified). The previous 10ms-then-nothing
+			 * gap was nowhere near enough settle time, and with
+			 * nothing here to keep the port from being probed as
+			 * "connected" too early, the generic USB core's own
+			 * hotplug polling can end up never re-noticing the
+			 * device at all if it wasn't ready yet — matching the
+			 * "device never enumerates on this port no matter how
+			 * long you wait afterward" symptom root-caused this
+			 * session. Give the device real time to power back up
+			 * before driver init continues: at probe the wait is
+			 * inline; when called with IRQs off it runs from a work
+			 * item (see ark_musb_start_vbus_cycle()). */
+			ark_musb_start_vbus_cycle(glue);
 
 			if (musb->is_runtime_suspended) {
 				dev_dbg(musb->controller, "%s:%d suspend save\n", __func__, __LINE__);
@@ -723,6 +752,7 @@ static int musb_ark_probe(struct platform_device *pdev)
 	}
 
 	glue->dev = &pdev->dev;
+	INIT_WORK(&glue->vbus_cycle_work, ark_musb_vbus_cycle_work);
 	ret = of_property_read_u32(dn, "gpio-id", &glue->gpio_id);
 	if(ret) {
 		return -EINVAL;
