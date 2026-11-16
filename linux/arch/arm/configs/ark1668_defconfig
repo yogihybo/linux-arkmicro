@@ -3,8 +3,9 @@ CONFIG_KERNEL_LZO=y
 CONFIG_SYSVIPC=y
 CONFIG_NO_HZ_IDLE=y
 CONFIG_HIGH_RES_TIMERS=y
-CONFIG_LOG_BUF_SHIFT=18
-CONFIG_DYNAMIC_DEBUG=y
+# LOG_BUF_SHIFT 16->18 and DYNAMIC_DEBUG were added together (d0d171cae)
+# for verbose debug logging; both reverted 2026-11-17 (debug options off).
+CONFIG_LOG_BUF_SHIFT=16
 CONFIG_CGROUPS=y
 CONFIG_MEMCG=y
 CONFIG_CGROUP_SCHED=y
@@ -62,7 +63,29 @@ CONFIG_INET=y
 CONFIG_IPV6=y
 CONFIG_WIRELESS=y
 CONFIG_CFG80211=m
+# CONFIG_CFG80211_WEXT: wireless-extensions compat for the vendor
+# Realtek drivers (rtl8811cu); was only in the live .config.
+CONFIG_CFG80211_WEXT=y
 CONFIG_MAC80211=m
+# Bluetooth (BlueZ 5.66 on hci0 via rtk_hciattach 3-Wire H5 @ 1.5 Mbps on
+# /dev/ttyHS1, used in production for wireless Android Auto's RFCOMM
+# pairing and PAN tethering): yet another set that only ever lived in the
+# hand-edited .config, never captured here. A --defconfig rebuild would
+# have silently dropped the whole BT stack. Matches the deployed 4.19.192
+# #26 kernel (hci/rfcomm/bnep/hidp/h5/serdev/rfkill all in System.map; no
+# H4 or BT_HCIUART_RTL). See prado-firmware-reconstruction
+# docs/BLUEZ_AND_KERNEL_BLUETOOTH_HANDOFF.md.
+CONFIG_BT=y
+CONFIG_BT_RFCOMM=y
+CONFIG_BT_RFCOMM_TTY=y
+CONFIG_BT_BNEP=y
+CONFIG_BT_BNEP_MC_FILTER=y
+CONFIG_BT_BNEP_PROTO_FILTER=y
+CONFIG_BT_HIDP=y
+CONFIG_BT_HS=y
+CONFIG_BT_HCIUART=y
+CONFIG_BT_HCIUART_3WIRE=y
+CONFIG_RFKILL=y
 # CONFIG_UEVENT_HELPER is not set
 CONFIG_DEVTMPFS=y
 CONFIG_DEVTMPFS_MOUNT=y
@@ -126,6 +149,8 @@ CONFIG_DEVKMEM=y
 CONFIG_SERIAL_ARKMICRO=y
 CONFIG_HS_SERIAL_ARKMICRO=y
 CONFIG_SERIAL_ARKMICRO_CONSOLE=y
+# serdev bus for BT_HCIUART_SERDEV (part of the Bluetooth block above).
+CONFIG_SERIAL_DEV_BUS=y
 # CONFIG_HW_RANDOM is not set
 CONFIG_I2C=y
 # CONFIG_I2C_COMPAT is not set
@@ -211,21 +236,11 @@ CONFIG_SND_SOC_ARK1668_DAC=y
 # symptom ("#0: Dummy 1", no real card) as all three prior sound bugs.
 CONFIG_SND_SIMPLE_CARD_UTILS=y
 CONFIG_SND_SIMPLE_CARD=y
-# Added 2026-07-28 for the AA audio stutter investigation
-# (docs/AUDIO_SUBSYSTEM_INVESTIGATION.md). ALSA core normally detects a
-# PCM ring-buffer overrun/underrun (XRUN) silently -- it just flips
-# runtime->status->state to SNDRV_PCM_STATE_XRUN with no log line
-# unless SND_PCM_XRUN_DEBUG is on. That option's own Kconfig help text
-# is a direct match for our symptom: "if you have trouble with sound
-# clicking when system is loaded, it may help to determine the process
-# or driver which causes the scheduling gaps." Turning this on gives a
-# real dmesg timestamp + XRUN report the moment ALSA itself sees the
-# gap, instead of continuing to guess candidate kernel-side causes from
-# static analysis alone.
-CONFIG_SND_VERBOSE_PROCFS=y
-CONFIG_SND_DEBUG=y
-CONFIG_SND_PCM_XRUN_DEBUG=y
-CONFIG_SND_VERBOSE_PRINTK=y
+# SND_DEBUG / SND_PCM_XRUN_DEBUG / SND_VERBOSE_PRINTK were added
+# 2026-07-28 (d01a346d4) for the AA audio stutter investigation and
+# removed 2026-11-17 to take the debug overhead out of the audio path.
+# Re-add them here if XRUN logging is needed again (rcS's xrun_debug
+# write is guarded by [ -e ] and simply skips while they're off).
 # CONFIG_HID_GENERIC is not set
 # CONFIG_USB_HID is not set
 CONFIG_USB=y
@@ -383,9 +398,14 @@ CONFIG_DEBUG_SECTION_MISMATCH=y
 # neither lists it as a dependency -- so dropping it keeps the tracers
 # we actually want without the whole-kernel code-patching. Not yet
 # re-tested on hardware to confirm this was really the trigger.
-CONFIG_FTRACE=y
-CONFIG_IRQSOFF_TRACER=y
-CONFIG_SCHED_TRACER=y
+#
+# 2026-11-17: FTRACE/IRQSOFF_TRACER/SCHED_TRACER removed as well (the
+# investigation is over). IRQSOFF_TRACER hooks every IRQ disable/enable
+# (TRACE_IRQFLAGS) even when no trace is running. Out-of-tree modules
+# built while it was on import trace_hardirqs_on/off, which no longer
+# exist without it: galcore.ko must be rebuilt against this config (see
+# gpu/known-good-pairing-6.2.4.p1.8/README.md).
+# CONFIG_FTRACE is not set
 CONFIG_DEBUG_USER=y
 CONFIG_DEBUG_LL=y
 CONFIG_DEBUG_ARKMICRO_UART=y

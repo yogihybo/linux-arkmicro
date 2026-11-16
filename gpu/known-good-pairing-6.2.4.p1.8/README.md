@@ -138,3 +138,16 @@ galcore.ko` (the actual deployed file, gitignored, staged by hand per
 this README's own instructions above). **Not yet hardware-tested** —
 next boot needs to confirm this actually resolves the Oops without
 regressing whatever got EffectWatch's ioctls working before.
+
+## 2026-11-17: rebuilt after the kernel debug options were turned off
+
+`ark1668_defconfig` dropped FTRACE/IRQSOFF_TRACER/SCHED_TRACER, the ALSA
+debug set and DYNAMIC_DEBUG. The previous `galcore.ko` imported
+`trace_hardirqs_on`/`trace_hardirqs_off` and `kmem_cache_alloc_trace`, which
+only exist with those tracers on, so it would have failed to load with
+"Unknown symbol" on the new kernel. Rebuilt with the same command as above
+(Linaro 7.3.1 via `env.source`); every import now resolves against the new
+`System.map`, vermagic `4.19.192 mod_unload ARMv7 p2v8`. Copied over this
+directory's checkpoint and `compiled_modules/lib/modules/4.19.192/galcore.ko`.
+Rule of thumb: any kernel config change that adds or removes exported
+symbols needs this module rebuilt. **Not yet hardware-tested.**

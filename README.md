@@ -24,7 +24,7 @@ Three real artifacts come out of this repo and the scripts around it:
 
 - **Kernel** (`zImage.w_dtb`) — Linux 4.19.192.
 - **U-Boot** (`UBOOT.BIN`) — the bootloader.
-- **Modern rootfs** (config name `ark1668_ft_dyn_defconfig`, dynamically linked, glibc 2.25) — deployed via `prado-firmware-reconstruction/build_bootable_sdcard_dyn.sh`.
+- **Modern rootfs** (config name `ark1668_ft_dyn_defconfig`, dynamically linked, glibc 2.30) — deployed via `prado-firmware-reconstruction/build_bootable_sdcard_dyn.sh`.
 
 A separate "stock" rootfs also boots on this board, but it's built and
 owned entirely by the sibling `prado-firmware-reconstruction` repo
