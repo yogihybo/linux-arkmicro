@@ -1,5 +1,8 @@
 # local-src/
 
+> **You don't need to do this by hand.** `make setup` in the main repository downloads these five packages,
+> checks them and makes the changes described below. This page explains what it does and why.
+
 Real upstream source trees for version-bumped packages, referenced by
 `../package-overrides.mk` via Buildroot's `<PKG>_OVERRIDE_SRCDIR`
 mechanism (`BR2_PACKAGE_OVERRIDE_FILE`). Not committed to git (too

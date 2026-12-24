@@ -77,6 +77,41 @@ linux-arkmicro/
 └── env.source                  ← sets up CROSS_COMPILE/ARCH/PATH, see below
 ```
 
+## Dependencies
+
+These aren't in git. **`make setup` in the main repository downloads all of them,** checks the ones marked ✔
+against a fixed SHA-256, and makes the small changes some need. Its `tools/fetch_sources.sh` has the exact
+addresses, checksums and changes.
+
+**Compilers,** in `buildroot-external/toolchain/`:
+
+| Download | Used for | From |
+|---|---|---|
+| Linaro GCC 7.3.1-2018.05 ✔ | Kernel and U-Boot | [This repository's `toolchain` release](https://github.com/yogihybo/linux-arkmicro/releases/tag/toolchain), because Linaro no longer offers it |
+| Bootlin `armv7-eabihf--glibc--stable-2020.02-1` (GCC 8.4.0) | Base system, `custom_ui` and Android Auto | [toolchains.bootlin.com](https://toolchains.bootlin.com/) |
+
+**Source packages,** in `buildroot-external/local-src/`. They replace the older versions that come with
+Buildroot. The build stops with "does not exist" if one is missing:
+
+| Package | Version | Used for | Licence |
+|---|---|---|---|
+| OpenSSL ✔ | 1.1.1w | SSH and Wi-Fi | OpenSSL and SSLeay |
+| D-Bus ✔ | 1.12.20 | Bluetooth | AFL-2.1 or GPL-2.0+ |
+| hostapd ✔ | 2.10 | The box's Wi-Fi network | BSD-3-Clause |
+| wpa_supplicant ✔ | 2.10 | Joining other Wi-Fi networks | BSD-3-Clause |
+| fakeroot ✔ | 1.31 | Building only, not in the image | GPL-3.0+ |
+
+OpenSSL 1.1.1 no longer gets public security fixes.
+
+**Everything else in the base system** (OpenSSH, ALSA, GLib and so on) is downloaded by Buildroot itself during
+the build, at the versions in `buildroot/package/`. For a full list with licences, run
+`make BR2_EXTERNAL=../buildroot-external legal-info` in `buildroot/`.
+
+**From the main repository:** `bluetoothd-test`, `rtk-hciattach-test` and `dmesg-tool` take their files from
+its `tools/` folder, so it has to be next to this one, with the name shown above.
+
+**Programs on your computer** are listed under [Toolchain](#toolchain).
+
 ## Toolchain
 
 This repo builds three things, and they deliberately use **two different
