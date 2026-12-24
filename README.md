@@ -1,36 +1,52 @@
-# linux-arkmicro — ARK1668/ARK1680 vendor SDK
+# linux-arkmicro: kernel, U-Boot and base system for Limcet P305/P306 boxes
 
-ArkMicro's vendor Linux/U-Boot/Buildroot SDK (`RD_Software/linux-arkmicro`),
-used by [`prado-firmware-reconstruction`](https://github.com/yogihybo/Limcet-P305-Box-Android-Auto-Carplay)
-to build a Linux 4.19.192 kernel and U-Boot 2018.07 for the Toyota Prado
-Limcet P305/P306 dashboard head unit — plain **ARK1668** SoC, Cortex-A5,
-board target `ark1668_limcet_p305` (not "ARK1668E", a different,
-Cortex-A7 SoC sub-variant used by unrelated boards like
-`ark1668e_devb`; the two names get mixed up elsewhere in this
-project's docs). See `docs/KERNEL_REFERENCE.md` and
-`docs/UBOOT_BUILD_GUIDE.md` in `prado-firmware-reconstruction` for
-deeper reverse-engineering reference material.
+This is the Linux system underneath
+[Open firmware for Limcet P305/P306 Android Auto boxes](https://github.com/yogihybo/Limcet-P305-Box-Android-Auto-Carplay).
 
-## Overview
+> **Want to install it or build an image?** Start in
+> [the main repository](https://github.com/yogihybo/Limcet-P305-Box-Android-Auto-Carplay). It downloads the
+> right version of this one, builds it and puts the image together. You only need to work here to change the
+> kernel, a driver, U-Boot or the base system.
 
-This repo builds the shared kernel and bootloader for the board, plus
-one rootfs image: a modern, dynamically-linked, general-purpose
-Buildroot rootfs for the device. `custom_ui`/`androidauto-sidecar` are
-its current primary workload, not its whole scope — it's not built
-narrowly around them. All three artifacts boot via the same U-Boot
-commands (see "Filesystem images" below).
+## How the two fit together
 
-Three real artifacts come out of this repo and the scripts around it:
+| | Main repository | This repository |
+|---|---|---|
+| **Contains** | The interface and Android Auto, startup scripts, settings, the image builder | Linux 4.19.192, U-Boot 2018.07, Buildroot |
+| **Produces** | The finished SD card or USB image | The parts below, which the image builder picks up |
 
-- **Kernel** (`zImage.w_dtb`) — Linux 4.19.192.
-- **U-Boot** (`UBOOT.BIN`) — the bootloader.
-- **Modern rootfs** (config name `ark1668_ft_dyn_defconfig`, dynamically linked, glibc 2.30) — deployed via `prado-firmware-reconstruction/build_bootable_sdcard_dyn.sh`.
+Keep both in the same folder, with these names:
 
-A separate "stock" rootfs also boots on this board, but it's built and
-owned entirely by the sibling `prado-firmware-reconstruction` repo
-(`build_bootable_sdcard.sh`/`firmware_overlay/`) — not by anything
-here. It's mentioned in "Filesystem images" only as context for why
-the modern rootfs exists.
+```
+your-folder/
+├── prado-firmware-reconstruction/    <- the main repository
+└── linux-arkmicro/                   <- this one
+```
+
+The names matter: three Buildroot packages here (`bluetoothd-test`, `rtk-hciattach-test`, `dmesg-tool`)
+take their files from `../prado-firmware-reconstruction/tools/`.
+
+| Part | Built by, here | Or from the main repository | Used by the image |
+|---|---|---|---|
+| Kernel and modules | `./build_kernel.sh` | `make kernel` (also builds the GPU driver) | `linux/arch/arm/boot/zImage`, the board's `.dtb`, `compiled_modules/` |
+| U-Boot | `./build_uboot.sh` | `make uboot` | `u-boot/u-boot.bin`; the image builder adds the ARK header |
+| Base system | `cd buildroot && make BR2_EXTERNAL=../buildroot-external` | `make rootfs` | `buildroot/output/images/rootfs.tar` |
+
+**After committing a change here,** record it in the main repository, because each version of that one is tied
+to an exact commit of this one:
+
+```bash
+git -C ../linux-arkmicro rev-parse HEAD > image/linux-arkmicro.rev    # run in the main repository
+```
+
+It's based on ArkMicro's own SDK (`RD_Software/linux-arkmicro`). The processor is a plain **ARK1668**
+(Cortex-A5) and the board target is `ark1668_limcet_p305`. The ARK1668E is a different chip, used by other
+boards in this tree.
+
+More background is in the main repository's docs:
+technical reference (`docs/TECHNICAL.md`),
+kernel reference (`docs/reference/KERNEL_REFERENCE.md`) and
+U-Boot guide (`docs/guide/UBOOT_BUILD_GUIDE.md`).
 
 ## Quick start — automated build scripts
 
@@ -133,10 +149,8 @@ make dtbs
 cat arch/arm/boot/zImage arch/arm/boot/dts/ark1668_limcet_p305.dtb > ../zImage.w_dtb
 ```
 
-`prado-firmware-reconstruction/build_bootable_sdcard.sh` auto-detects
-`arch/arm/boot/zImage`/`zImage.w_dtb` and `compiled_modules/` when this
-repo is a sibling directory (or at `~/Downloads/linux-arkmicro`) — no
-manual copying needed after a build.
+The main repository's image builder finds `arch/arm/boot/zImage`, the `.dtb` and `compiled_modules/` by itself
+when the two repositories are side by side, so there's nothing to copy.
 
 ### `.config` vs `ark1668_defconfig`
 
@@ -216,10 +230,8 @@ both in sync) adds it, run from the `u-boot/` build directory:
 python3 ../inject_ark_header.py u-boot.bin UBOOT.BIN
 ```
 
-`build_bootable_sdcard.sh --new-uboot` does this automatically as part
-of populating an SD card image. Manual SD card population (header
-injection + copying `UBOOT.BIN`/DTB/`uEnv.txt` to the boot partition)
-is documented in `docs/UBOOT_BUILD_GUIDE.md` "Step 7".
+The main repository's `make image` adds the header itself. Doing it by hand is covered in its
+U-Boot guide (`docs/guide/UBOOT_BUILD_GUIDE.md`).
 
 ## U-Boot boot commands
 
@@ -229,17 +241,14 @@ these boot paths, each runnable by hand at the serial console:
 | Command | Kernel/DTB from | Rootfs from | Notes |
 |---|---|---|---|
 | `bootnand` | NAND | NAND | 100% stock, untouched by this repo |
-| `bootusb` | USB p1 | USB p2 | default autoboot's first attempt |
-| `bootmmc` | SD p1 | SD p2 | not tried automatically — see below |
+| `bootusb` | USB p1 | USB p2 | tried first at startup |
+| `bootmmc` | SD p1 | SD p2 | tried if there's no usable USB stick |
 | `bootstock` / `boothybrid` | — | — | chainloads the real stock U-Boot binary; manual only |
-| `bootcheck` | — | — | NAND-persisted boot-count fallback logic |
+| `bootcheck` | — | — | counts unconfirmed starts, in memory that survives a restart but not a power-off |
 
-**Default autoboot only tries `bootusb`, then falls back to
-`bootnand`** — it does not try `bootmmc` automatically. To boot an
-SD-card image, interrupt autoboot at the serial console (`Hit space
-to stop autoboot:`, in the early boot banner) and run `bootmmc`
-manually, or write the same image to a USB drive instead so the
-default chain picks it up.
+**At startup** U-Boot loads `uEnv.txt` from the SD card, then tries `bootusb`, then `bootmmc`, then the stock
+firmware (`run nandboot`). After three unconfirmed starts in a row, `bootcheck` sends it straight to stock. A
+`uenvcmd=` line in `uEnv.txt` replaces this order.
 
 ## Filesystem images
 
@@ -250,38 +259,21 @@ shared kernel/U-Boot output above (`zImage.w_dtb`, `compiled_modules/`).
 not its defining scope — nothing about the rootfs precludes running
 other things.
 
-**Context (not built here)**: a separate "stock" rootfs — the patched
-original vendor rootfs, running `MsnCoreApp`/`sink`/`blueware` alongside
-`custom_ui`/`androidauto-sidecar` — also boots on this board, via the
-same `bootusb`/`bootmmc` commands. It's built and owned entirely by
-the sibling `prado-firmware-reconstruction` repo
-(`build_bootable_sdcard.sh`/`firmware_overlay/`), not by anything in
-this repo. It's relevant here only as the reason this repo's own
-rootfs exists: the stock rootfs ships glibc 2.27, older than this
-repo's own cross-compiler targets, so `custom_ui`/`androidauto-sidecar`
-had to be statically linked to run on it — and on this device (173MB
-RAM, no swap), static linking left them with no library pages shared
-with the rest of the system, the root cause of a real `kswapd0`
-page-thrashing crash (`ECONNRESET` killing live Android Auto
-sessions). The fix is dynamic linking, which needs a rootfs whose own
-glibc matches the build toolchain — hence this repo's own,
-general-purpose Buildroot rootfs, built with its own toolchain (see
-"Toolchain" above), independent of the kernel/U-Boot's Linaro one.
+It's dynamically linked on purpose. The box has 173 MB of usable memory and no swap, and earlier statically
+linked builds on the stock root filesystem ran out of it during Android Auto. Its glibc (2.30) matches its own
+compiler, not the kernel's; see "Toolchain" above. The stock-based root filesystem is built in the main
+repository, not here.
 
 | | |
 |---|---|
 | Config | `buildroot-external/configs/ark1668_ft_dyn_defconfig` (forked from `ark1668_ft_defconfig`) |
-| Overlay | `prado-firmware-reconstruction/firmware_overlay_dyn/` |
+| Overlay | `image/rootfs/` in the main repository, added by its image builder |
 | Toolchain | Bootlin `armv7-eabihf--glibc--stable-2020.02-1`, GCC 8.4.0 — see "Toolchain" above for why this differs from the kernel/U-Boot toolchain |
 | glibc | 2.30 (matches this rootfs's own toolchain, not the kernel/U-Boot one) |
 | Binaries | Base rootfs is dynamically linked throughout. `custom_ui`/`androidauto-sidecar` (its current workload) are dynamic ELF; BlueZ/`rtk_hciattach`/select `tools/*` stay static, carried in via the overlay rather than rebuilt as Buildroot packages — see each tool's own `tools/*/README.md` |
 | Build | `cd buildroot && make BR2_EXTERNAL=../buildroot-external` |
-| Deploy | `sudo prado-firmware-reconstruction/build_bootable_sdcard_dyn.sh --non-interactive` (thin wrapper around the stock repo's own `build_bootable_sdcard.sh`, which it never modifies), then `dd` the resulting image to an SD card or USB drive |
-| Boot | `bootusb` (default) or `bootmmc` |
-
-Reference docs: `custom_ui/docs/BLUEZ_MIGRATION_AND_BLUEWARE_DEPRECATION_HANDOFF.md`
-for the Bluetooth/BlueZ stack specifically; `~/.claude/plans/merry-snacking-wirth.md`
-(this machine only) for the full build/design history behind this rootfs.
+| Deploy | `make image` in the main repository, then write the image to a card or stick |
+| Boot | `bootusb`, then `bootmmc` |
 
 ## Board-code logging convention
 
