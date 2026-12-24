@@ -95,7 +95,7 @@ Buildroot. The build stops with "does not exist" if one is missing:
 
 | Package | Version | Used for | Licence |
 |---|---|---|---|
-| OpenSSL ✔ | 1.1.1w | SSH and Wi-Fi | OpenSSL and SSLeay |
+| OpenSSL ✔ | 1.1.1w | SSH, and joining other Wi-Fi networks | OpenSSL and SSLeay |
 | D-Bus ✔ | 1.12.20 | Bluetooth | AFL-2.1 or GPL-2.0+ |
 | hostapd ✔ | 2.10 | The box's Wi-Fi network | BSD-3-Clause |
 | wpa_supplicant ✔ | 2.10 | Joining other Wi-Fi networks | BSD-3-Clause |
