@@ -87,28 +87,29 @@ against a fixed SHA-256. Its `tools/fetch_sources.sh` has the exact addresses an
 | Linaro GCC 7.3.1-2018.05 ✔ | U-Boot | [This repository's `toolchain` release](https://github.com/yogihybo/linux-arkmicro/releases/tag/toolchain), because Linaro no longer offers it |
 | Bootlin `armv7-eabihf--glibc--stable-2020.02-1` (GCC 8.4.0) | Base system, `custom_ui` and Android Auto | [toolchains.bootlin.com](https://toolchains.bootlin.com/) |
 
-**Source packages,** in `buildroot-external/local-src/`. They replace the older versions that come with
-Buildroot. The build stops with "does not exist" if one is missing:
+**Source packages,** in `buildroot-external/local-src/`. It replaces the older version that comes with
+Buildroot. The build stops with "does not exist" if it's missing:
 
 | Package | Version | Used for | Licence |
 |---|---|---|---|
-| D-Bus ✔ | 1.12.20 | Bluetooth | AFL-2.1 or GPL-2.0+ |
 | fakeroot ✔ | 1.31 | Building only, not in the image | GPL-3.0+ |
 
 **Updated in `buildroot/package/`,** so Buildroot downloads and checks them itself:
 
 | Package | Version | Used for | Licence |
 |---|---|---|---|
+| D-Bus | 1.14.10 | Bluetooth | AFL-2.1 or GPL-2.0+ |
+| Expat | 2.11.0 | Reading D-Bus's settings | MIT |
 | hostapd | 2.12.2 | The box's Wi-Fi network | BSD-3-Clause |
 | OpenSSH | 10.6p2 | SSH. Built without OpenSSL, so it accepts only Ed25519 keys and passwords | BSD |
-| zlib | 1.4 | Compression, for SSH and GLib | Zlib |
+| zlib | 1.4 | Compression, for SSH | Zlib |
 
 **BusyBox 1.38.0** (GPL-2.0) is ready-built in `board/arkmicro/ark1668-ft-dyn/busybox_overlay/`, inside
 `buildroot-external/`. To rebuild it, run `tools/build-busybox.sh` in the main repository.
 
 The base system has no OpenSSL. The Android Auto program brings its own, from the main repository.
 
-**Everything else in the base system** (ALSA, GLib and so on) is downloaded by Buildroot itself during
+**Everything else in the base system** (ALSA, ncurses and so on) is downloaded by Buildroot itself during
 the build, at the versions in `buildroot/package/`. For a full list with licences, run
 `make BR2_EXTERNAL=../buildroot-external legal-info` in `buildroot/`.
 

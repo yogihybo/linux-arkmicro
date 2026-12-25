@@ -5,13 +5,8 @@
 # step only exists for packages it downloads itself. Any change would have to be made to the
 # files in local-src/.
 
-# dbus: 1.12.10 -> 1.12.20 (same-branch, fixes real CVE-2020-12049 --
-# a NULL-deref DoS via a malformed message). No existing Buildroot
-# patches for this package, nothing to re-verify compatibility for.
-DBUS_OVERRIDE_SRCDIR = $(BR2_EXTERNAL_ARK_PATH)/local-src/dbus-1.12.20
-
-# hostapd and openssh are updated in buildroot/package/ itself, so Buildroot fetches
-# them. OpenSSL and wpa_supplicant aren't in the image any more.
+# D-Bus, Expat, zlib, hostapd and OpenSSH are updated in buildroot/package/ itself, so
+# Buildroot downloads and checks them. OpenSSL and wpa_supplicant aren't in the image any more.
 
 # host-fakeroot: 1.20.2 -> 1.31 -- real BUG fix, not just a version
 # refresh. 1.20.2's chown-faking is broken on this host: an isolated
