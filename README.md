@@ -101,6 +101,10 @@ Buildroot. The build stops with "does not exist" if one is missing:
 |---|---|---|---|
 | hostapd | 2.12.2 | The box's Wi-Fi network | BSD-3-Clause |
 | OpenSSH | 10.6p2 | SSH. Built without OpenSSL, so it accepts only Ed25519 keys and passwords | BSD |
+| zlib | 1.4 | Compression, for SSH and GLib | Zlib |
+
+**BusyBox 1.38.0** (GPL-2.0) is ready-built in `board/arkmicro/ark1668-ft-dyn/busybox_overlay/`, inside
+`buildroot-external/`. To rebuild it, run `tools/build-busybox.sh` in the main repository.
 
 The base system has no OpenSSL. The Android Auto program brings its own, from the main repository.
 
