@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 21:00:11 +1100
+Subject: [PATCH] Bluetooth: hci_h5: add the RTL8761BTV, and use it on the
+ Limcet P305
+
+btrtl already knows this chip; hci_h5 had no name for it. The other small
+Realtek chips' settings fit: no runtime power management, and a reset through
+enable-gpios whenever the port is opened.
+
+The compatible name and the choice of settings come from the OpenP2000 project.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../bindings/net/bluetooth/realtek,bluetooth.yaml    |  1 +
+ arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts   | 12 ++++++++++++
+ drivers/bluetooth/hci_h5.c                           |  2 ++
+ 3 files changed, 15 insertions(+)
+
+diff --git a/Documentation/devicetree/bindings/net/bluetooth/realtek,bluetooth.yaml b/Documentation/devicetree/bindings/net/bluetooth/realtek,bluetooth.yaml
+index 7d567122b..e8598a3cd 100644
+--- a/Documentation/devicetree/bindings/net/bluetooth/realtek,bluetooth.yaml
++++ b/Documentation/devicetree/bindings/net/bluetooth/realtek,bluetooth.yaml
+@@ -23,6 +23,7 @@ properties:
+           - realtek,rtl8723bs-bt
+           - realtek,rtl8723cs-bt
+           - realtek,rtl8723ds-bt
++          - realtek,rtl8761btv-bt
+           - realtek,rtl8822cs-bt
+       - items:
+           - enum:
+diff --git a/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts b/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
+index 678a90d2f..6eb7f11e5 100644
+--- a/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
++++ b/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
+@@ -228,6 +228,18 @@ &uart1 {
+ 	status = "disabled";
+ };
+ 
++/*
++ * The RTL8761BTV Bluetooth chip. It forgets its firmware when it loses power or
++ * is reset; hci_uart resets it through GPIO 91 and sends the firmware each time
++ * it starts. With this node there is no /dev/ttyHS1.
++ */
++&uart5 {
++	bluetooth {
++		compatible = "realtek,rtl8761btv-bt";
++		enable-gpios = <&gpio2 27 GPIO_ACTIVE_HIGH>;
++	};
++};
++
+ // LCD Framebuffer Configuration
+ //
+ // pinctrl-0 reverted to the stock full pinctrl_lcd_rgb888 group
+diff --git a/drivers/bluetooth/hci_h5.c b/drivers/bluetooth/hci_h5.c
+index 2b871a6db..65bf55f5a 100644
+--- a/drivers/bluetooth/hci_h5.c
++++ b/drivers/bluetooth/hci_h5.c
+@@ -1116,6 +1116,8 @@ static const struct of_device_id rtl_bluetooth_of_match[] = {
+ 	  .data = (const void *)&h5_data_rtl8723bs },
+ 	{ .compatible = "realtek,rtl8723ds-bt",
+ 	  .data = (const void *)&h5_data_rtl8723bs },
++	{ .compatible = "realtek,rtl8761btv-bt",
++	  .data = (const void *)&h5_data_rtl8723bs },
+ #endif
+ 	{ },
+ };
+-- 
+2.39.5
+

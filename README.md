@@ -23,7 +23,7 @@ your-folder/
 └── linux-arkmicro/                   <- this one
 ```
 
-The names matter: three Buildroot packages here (`bluetoothd-test`, `rtk-hciattach-test`, `dmesg-tool`)
+The names matter: two Buildroot packages here (`bluetoothd-test`, `dmesg-tool`)
 take their files from `../prado-firmware-reconstruction/tools/`.
 
 | Part | Built by, here | Or from the main repository | Used by the image |
@@ -112,7 +112,7 @@ The base system has no OpenSSL. The Android Auto program brings its own, from th
 the build, at the versions in `buildroot/package/`. For a full list with licences, run
 `make BR2_EXTERNAL=../buildroot-external legal-info` in `buildroot/`.
 
-**From the main repository:** `bluetoothd-test`, `rtk-hciattach-test` and `dmesg-tool` take their files from
+**From the main repository:** `bluetoothd-test` and `dmesg-tool` take their files from
 its `tools/` folder, so it has to be next to this one, with the name shown above.
 
 **Programs on your computer** are listed under [Toolchain](#toolchain).
@@ -220,7 +220,7 @@ repository, not here.
 | Overlay | `image/rootfs/` in the main repository, added by its image builder |
 | Toolchain | Bootlin `armv7-eabihf--glibc--stable-2020.02-1`, GCC 8.4.0 — see "Toolchain" above for why this differs from the kernel/U-Boot toolchain |
 | glibc | 2.30 (matches this rootfs's own toolchain, not the kernel/U-Boot one) |
-| Binaries | Base rootfs is dynamically linked throughout. `custom_ui`/`androidauto-sidecar` (its current workload) are dynamic ELF; BlueZ/`rtk_hciattach`/select `tools/*` stay static, carried in via the overlay rather than rebuilt as Buildroot packages — see each tool's own `tools/*/README.md` |
+| Binaries | Base rootfs is dynamically linked throughout. `custom_ui`/`androidauto-sidecar` (its current workload) are dynamic ELF; BlueZ/select `tools/*` stay static, carried in via the overlay rather than rebuilt as Buildroot packages — see each tool's own `tools/*/README.md` |
 | Build | `cd buildroot && make BR2_EXTERNAL=../buildroot-external` |
 | Deploy | `make image` in the main repository, then write the image to a card or stick |
 | Boot | `bootusb`, then `bootmmc` |

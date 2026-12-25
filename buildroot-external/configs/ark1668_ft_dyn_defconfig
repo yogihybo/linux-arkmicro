@@ -151,7 +151,6 @@ BR2_PACKAGE_WIRELESS_TOOLS=y
 # strace/gdbserver, the ~23 hand-invoked hardware bring-up tools) can
 # follow the exact same package pattern later.
 BR2_PACKAGE_BLUETOOTHD_TEST=y
-BR2_PACKAGE_RTK_HCIATTACH_TEST=y
 BR2_PACKAGE_DMESG_TOOL=y
 
 # host-fakeroot 1.20.2 doesn't compile against a modern host glibc

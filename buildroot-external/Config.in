@@ -23,5 +23,4 @@ source "$BR2_EXTERNAL_ARK_PATH/package/ark1668eapp/Config.in"
 # already hardware-confirmed tools/ artifacts, same local-site pattern
 # as the packages above.
 source "$BR2_EXTERNAL_ARK_PATH/package/bluetoothd-test/Config.in"
-source "$BR2_EXTERNAL_ARK_PATH/package/rtk-hciattach-test/Config.in"
 source "$BR2_EXTERNAL_ARK_PATH/package/dmesg-tool/Config.in"
