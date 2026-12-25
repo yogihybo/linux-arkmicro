@@ -55,7 +55,7 @@ Then run `../build_kernel.sh --clean`.
 - Most ARK1668 drivers come from Arkmicro's Linux 4.19 (authors named there: Sim, Leo, Jack Tang), found through
   [Wh1terat/linux-arkmicro](https://github.com/Wh1terat/linux-arkmicro).
 - The touch and `/dev/ark_display` drivers were rebuilt by studying the factory's kernel.
-- The Wi-Fi changes, and the check of the video decoder's registers, follow
+- The Wi-Fi changes, the Bluetooth chip's name and settings, and the check of the video decoder's registers follow
   [OpenP2000](https://github.com/gozmanyoni/OpenP2000).
 
 These files came with Arkmicro's GPL kernel but don't state a licence themselves: `ark1668.dtsi`,
