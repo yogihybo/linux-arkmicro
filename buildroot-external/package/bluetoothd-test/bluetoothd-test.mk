@@ -15,7 +15,6 @@ BLUETOOTHD_TEST_SITE = $(BR2_EXTERNAL_ARK_PATH)/../../prado-firmware-reconstruct
 BLUETOOTHD_TEST_SITE_METHOD = local
 
 define BLUETOOTHD_TEST_INSTALL_TARGET_CMDS
-	$(INSTALL) -D -m 0755 $(@D)/bluetoothd $(TARGET_DIR)/usr/sbin/bluetoothd
 	$(INSTALL) -D -m 0644 $(@D)/dbus-policy/bluetooth.conf $(TARGET_DIR)/usr/etc/dbus-1/system.d/bluetooth.conf
 	$(INSTALL) -D -m 0644 $(@D)/dbus-policy/system-diagnostic.conf $(TARGET_DIR)/etc/dbus-policy/system-diagnostic.conf
 endef
