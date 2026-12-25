@@ -18,7 +18,7 @@ Tried in a car on 25 December 2026, on a Limcet P305 box:
 |---|---|
 | Start from USB, screen, touch, steering wheel and gear input | Works |
 | Wi-Fi access point (RTL8811CU, `rtw88`) | Works |
-| Bluetooth (RTL8761BTV, `hci_uart`) | Works. Restarting without cutting the power is untested |
+| Bluetooth (RTL8761BTV, `hci_uart`) | Works from cold. After a restart without cutting the power the chip did not answer; the longer reset for that is untested |
 | Sound | Works |
 | H.264 video, with the open Hantro driver | Works |
 | Reversing camera | Compiled; not confirmed with 6.18 |
