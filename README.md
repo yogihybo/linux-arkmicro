@@ -23,8 +23,8 @@ your-folder/
 └── linux-arkmicro/                   <- this one
 ```
 
-The names matter: two Buildroot packages here (`bluetoothd-test`, `dmesg-tool`)
-take their files from `../prado-firmware-reconstruction/tools/`.
+The names matter: one Buildroot package here (`dmesg-tool`)
+takes its files from `../prado-firmware-reconstruction/tools/`.
 
 | Part | Built by, here | Or from the main repository | Used by the image |
 |---|---|---|---|
@@ -112,7 +112,7 @@ The base system has no OpenSSL. The Android Auto program brings its own, from th
 the build, at the versions in `buildroot/package/`. For a full list with licences, run
 `make BR2_EXTERNAL=../buildroot-external legal-info` in `buildroot/`.
 
-**From the main repository:** `bluetoothd-test` and `dmesg-tool` take their files from
+**From the main repository:** `dmesg-tool` takes its files from
 its `tools/` folder, so it has to be next to this one, with the name shown above.
 
 **Programs on your computer** are listed under [Toolchain](#toolchain).

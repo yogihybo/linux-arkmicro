@@ -22,5 +22,4 @@ source "$BR2_EXTERNAL_ARK_PATH/package/ark1668eapp/Config.in"
 # see merry-snacking-wirth.md) -- prebuilt-binary packages reusing
 # already hardware-confirmed tools/ artifacts, same local-site pattern
 # as the packages above.
-source "$BR2_EXTERNAL_ARK_PATH/package/bluetoothd-test/Config.in"
 source "$BR2_EXTERNAL_ARK_PATH/package/dmesg-tool/Config.in"
