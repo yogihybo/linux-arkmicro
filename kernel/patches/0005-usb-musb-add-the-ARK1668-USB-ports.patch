@@ -1,0 +1,1357 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:34 +1100
+Subject: [PATCH] usb: musb: add the ARK1668 USB ports
+
+---
+ drivers/usb/core/hub.c         |   8 +
+ drivers/usb/musb/Kconfig       |  10 +-
+ drivers/usb/musb/Makefile      |   1 +
+ drivers/usb/musb/musb_ark.c    | 792 +++++++++++++++++++++++++++++++++
+ drivers/usb/musb/musb_core.c   |   4 +
+ drivers/usb/musb/musb_core.h   |   8 +
+ drivers/usb/musb/musb_gadget.c |   1 +
+ drivers/usb/musb/musb_host.c   | 165 ++++++-
+ drivers/usb/musb/musb_host.h   |   2 +
+ drivers/usb/musb/musbhsdma.c   |  12 +-
+ include/linux/usb/hcd.h        |   2 +
+ 11 files changed, 988 insertions(+), 17 deletions(-)
+ create mode 100644 drivers/usb/musb/musb_ark.c
+
+diff --git a/drivers/usb/core/hub.c b/drivers/usb/core/hub.c
+index eedbe84a4..8ab02c80c 100644
+--- a/drivers/usb/core/hub.c
++++ b/drivers/usb/core/hub.c
+@@ -3160,6 +3160,14 @@ static int hub_port_reset(struct usb_hub *hub, int port1,
+ 	dev_err(&port_dev->dev, "Cannot enable. Maybe the USB cable is bad?\n");
+ 
+ done:
++	if (status && status != -ENOTCONN && status != -ENODEV &&
++	    !hub_is_superspeed(hub->hdev)) {
++		struct usb_hcd *hcd = bus_to_hcd(hub->hdev->bus);
++
++		if (hcd->driver->port_enable_failed)
++			hcd->driver->port_enable_failed(hcd);
++	}
++
+ 	if (status == 0) {
+ 		if (port_dev->quirks & USB_PORT_QUIRK_FAST_ENUM)
+ 			usleep_range(10000, 12000);
+diff --git a/drivers/usb/musb/Kconfig b/drivers/usb/musb/Kconfig
+index f56929267..67bfd5d6f 100644
+--- a/drivers/usb/musb/Kconfig
++++ b/drivers/usb/musb/Kconfig
+@@ -61,6 +61,14 @@ endchoice
+ 
+ comment "Platform Glue Layer"
+ 
++config USB_MUSB_ARKMICRO
++	tristate "Arkmicro ARK1668"
++	depends on ARCH_ARKMICRO
++	depends on NOP_USB_XCEIV
++	help
++	  Say Y here to enable support for the two USB controllers on
++	  Arkmicro's ARK1668.
++
+ config USB_MUSB_SUNXI
+ 	tristate "Allwinner (sunxi)"
+ 	depends on ARCH_SUNXI
+@@ -146,7 +154,7 @@ config USB_UX500_DMA
+ 
+ config USB_INVENTRA_DMA
+ 	bool 'Inventra'
+-	depends on USB_MUSB_OMAP2PLUS || USB_MUSB_MEDIATEK || USB_MUSB_JZ4740 || USB_MUSB_POLARFIRE_SOC
++	depends on USB_MUSB_OMAP2PLUS || USB_MUSB_MEDIATEK || USB_MUSB_JZ4740 || USB_MUSB_POLARFIRE_SOC || USB_MUSB_ARKMICRO
+ 	help
+ 	  Enable DMA transfers using Mentor's engine.
+ 
+diff --git a/drivers/usb/musb/Makefile b/drivers/usb/musb/Makefile
+index 5dccf0e45..05ac0742e 100644
+--- a/drivers/usb/musb/Makefile
++++ b/drivers/usb/musb/Makefile
+@@ -15,6 +15,7 @@ musb_hdrc-$(CONFIG_USB_MUSB_GADGET)$(CONFIG_USB_MUSB_DUAL_ROLE) += musb_gadget_e
+ musb_hdrc-$(CONFIG_DEBUG_FS)			+= musb_debugfs.o
+ 
+ # Hardware Glue Layer
++obj-$(CONFIG_USB_MUSB_ARKMICRO)		+= musb_ark.o
+ obj-$(CONFIG_USB_MUSB_OMAP2PLUS)		+= omap2430.o
+ obj-$(CONFIG_USB_MUSB_DSPS)			+= musb_dsps.o
+ obj-$(CONFIG_USB_MUSB_TUSB6010)			+= tusb6010.o
+diff --git a/drivers/usb/musb/musb_ark.c b/drivers/usb/musb/musb_ark.c
+new file mode 100644
+index 000000000..b25f67413
+--- /dev/null
++++ b/drivers/usb/musb/musb_ark.c
+@@ -0,0 +1,792 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Arkmicro ARK1668 MUSB "glue layer"
++ *
++ * Based on the TI DSPS glue layer,
++ * Copyright (C) 2012, by Texas Instruments
++ *
++ * The ARK1668 has two MUSB controllers with Mentor's own DMA engine. Each one
++ * has a GPIO that switches the port's 5 V supply, a GPIO that drives the
++ * controller's ID input, and a pair of soft-reset bits (controller and PHY) in
++ * the system registers.
++ */
++#include <linux/delay.h>
++#include <linux/dma-mapping.h>
++#include <linux/err.h>
++#include <linux/gpio.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/usb.h>
++#include <linux/usb/hcd.h>
++#include <linux/usb/musb.h>
++#include <linux/usb/of.h>
++#include <linux/workqueue.h>
++
++#include "musb_core.h"
++#include "musb_gadget.h"
++
++struct ark_glue {
++	struct device		*dev;
++	struct platform_device	*plat_dev;
++	struct musb		*musb;
++	struct timer_list	timer;		/* OTG poll timer */
++	int			gpio_id;
++	int			gpio_pwr;
++	int			usb_id_reg;
++	int			usb_id_offset;
++	void __iomem		*sys_base;
++	u32			usb_softrest_reg_offset;
++	u32			usb_softrest_bit_offset;
++	u32			usbphy_softrest_bit_offset;
++	struct work_struct	vbus_cycle_work;
++	struct work_struct	recover_work;	/* bus error seen by the ISR */
++	struct delayed_work	port_fail_work;	/* a port would not enable */
++	bool			recovering;	/* protected by musb->lock */
++};
++
++#define POLL_SECONDS			2
++#define is_peripheral_enabled(musb)	((musb)->port_mode != MUSB_HOST)
++#define is_host_enabled(musb)		((musb)->port_mode != MUSB_PERIPHERAL)
++#define is_otg_enabled(musb)		((musb)->port_mode == MUSB_OTG)
++
++/* DEVCTL with BDEVICE set and VBUS valid, but the session gone */
++#define ARK_DEVCTL_LOST_SESSION		(MUSB_DEVCTL_BDEVICE | MUSB_DEVCTL_VBUS)
++
++static u64 musb_dmamask = DMA_BIT_MASK(32);
++
++static struct ark_glue *musb_to_glue(struct musb *musb)
++{
++	return dev_get_drvdata(musb->controller->parent);
++}
++
++static void ark_musb_enable(struct musb *musb)
++{
++	musb_writeb(musb->ctrl_base, MUSB_INTRRXE, BIT(1) | BIT(2) | BIT(3) | BIT(4));
++	musb_writeb(musb->ctrl_base, MUSB_INTRTXE, BIT(1) | BIT(2) | BIT(3) | BIT(4));
++	musb_writeb(musb->ctrl_base, MUSB_INTRUSBE, 0xff & ~MUSB_INTR_SOF);
++
++	/* reading clears them */
++	musb_readb(musb->ctrl_base, MUSB_INTRRX);
++	musb_readb(musb->ctrl_base, MUSB_INTRTX);
++	musb_readb(musb->ctrl_base, MUSB_INTRUSB);
++}
++
++static void ark_musb_disable(struct musb *musb)
++{
++	musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
++}
++
++static void ark_musb_otg_timer(struct timer_list *t)
++{
++	struct ark_glue *glue = timer_container_of(glue, t, timer);
++	struct musb *musb = glue->musb;
++	void __iomem *mregs = musb->mregs;
++	unsigned long flags;
++	u8 devctl;
++
++	/* The controller does not report several OTG-critical status changes
++	 * from the transceiver, so poll for them.
++	 */
++	devctl = musb_readb(mregs, MUSB_DEVCTL);
++	dev_dbg(musb->controller, "poll devctl %02x (%s)\n", devctl,
++		musb_otg_state_string(musb));
++
++	spin_lock_irqsave(&musb->lock, flags);
++	switch (musb_get_state(musb)) {
++	case OTG_STATE_A_WAIT_VFALL:
++		/* Wait till VBUS falls below SessionEnd (~0.2V) */
++		if (devctl & MUSB_DEVCTL_VBUS) {
++			mod_timer(&glue->timer, jiffies + POLL_SECONDS * HZ);
++			break;
++		}
++		musb_set_state(musb, OTG_STATE_A_WAIT_VRISE);
++		break;
++	case OTG_STATE_B_IDLE:
++		if (!is_peripheral_enabled(musb))
++			break;
++
++		/* There's no ID-changed IRQ, so we have no good way to tell
++		 * when to switch to the A-Default state machine (by setting
++		 * the DEVCTL.SESSION flag).
++		 *
++		 * Workaround:	whenever we're in B_IDLE, try setting the
++		 * session flag every few seconds.	If it works, ID was
++		 * grounded and we're now in the A-Default state machine.
++		 *
++		 * NOTE setting the session flag is _supposed_ to trigger
++		 * SRP, but clearly it doesn't.
++		 */
++		musb_writeb(mregs, MUSB_DEVCTL, devctl | MUSB_DEVCTL_SESSION);
++		devctl = musb_readb(mregs, MUSB_DEVCTL);
++		if (devctl & MUSB_DEVCTL_BDEVICE)
++			mod_timer(&glue->timer, jiffies + POLL_SECONDS * HZ);
++		else
++			musb_set_state(musb, OTG_STATE_A_IDLE);
++		break;
++	default:
++		break;
++	}
++	spin_unlock_irqrestore(&musb->lock, flags);
++}
++
++/* Decide, after the core has handled a USB interrupt, whether the controller
++ * needs the full reset in ark_musb_recover_work(). Called with musb->lock held.
++ */
++static void ark_musb_check_recovery(struct ark_glue *glue, u8 int_usb, u8 devctl)
++{
++	struct musb *musb = glue->musb;
++	enum usb_otg_state state = musb_get_state(musb);
++	const char *why;
++
++	if ((int_usb & MUSB_INTR_VBUSERROR) && state == OTG_STATE_A_HOST)
++		why = "VBUS error";
++	else if ((int_usb & MUSB_INTR_BABBLE) && state == OTG_STATE_A_HOST)
++		why = "babble";
++	else if (devctl == ARK_DEVCTL_LOST_SESSION &&
++		 !(int_usb & MUSB_INTR_SESSREQ) &&
++		 state != OTG_STATE_B_PERIPHERAL)
++		why = "session lost";
++	else
++		return;
++
++	/* The recovery itself makes some of these happen; don't loop on them. */
++	if (glue->recovering)
++		return;
++
++	glue->recovering = true;
++	dev_err(musb->controller, "%s, resetting the port\n", why);
++	schedule_work(&glue->recover_work);
++}
++
++static irqreturn_t ark_musb_interrupt(int irq, void *hci)
++{
++	struct musb *musb = hci;
++	struct ark_glue *glue = musb_to_glue(musb);
++	irqreturn_t ret = IRQ_NONE;
++	unsigned long flags;
++
++	spin_lock_irqsave(&musb->lock, flags);
++
++	musb->int_rx = musb_readb(musb->ctrl_base, MUSB_INTRRX);
++	musb->int_tx = musb_readb(musb->ctrl_base, MUSB_INTRTX);
++	musb->int_usb = musb_readb(musb->ctrl_base, MUSB_INTRUSB);
++
++	if (musb->int_tx || musb->int_rx || musb->int_usb) {
++		/* the core changes int_usb as it goes */
++		u8 int_usb = musb->int_usb;
++		u8 devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++
++		ret = musb_interrupt(musb);
++		if (int_usb)
++			ark_musb_check_recovery(glue, int_usb, devctl);
++	}
++
++	/* poll for ID change */
++	if (is_otg_enabled(musb) && musb_get_state(musb) == OTG_STATE_B_IDLE)
++		mod_timer(&glue->timer, jiffies + POLL_SECONDS * HZ);
++
++	spin_unlock_irqrestore(&musb->lock, flags);
++
++	return ret;
++}
++
++/* Reset the controller and PHY as a peripheral, wait, then bring the port back
++ * as a host with its supply cycled. Process context.
++ */
++static void ark_musb_reset_port(struct musb *musb)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&musb->lock, flags);
++	musb_platform_set_mode(musb, MUSB_PERIPHERAL);
++	spin_unlock_irqrestore(&musb->lock, flags);
++
++	msleep(1000);
++
++	spin_lock_irqsave(&musb->lock, flags);
++	musb_platform_set_mode(musb, MUSB_OTG);
++	spin_unlock_irqrestore(&musb->lock, flags);
++}
++
++static void ark_musb_recover_work(struct work_struct *work)
++{
++	struct ark_glue *glue = container_of(work, struct ark_glue, recover_work);
++	struct musb *musb = glue->musb;
++	unsigned long flags;
++
++	spin_lock_irqsave(&musb->lock, flags);
++	musb_set_state(musb, OTG_STATE_A_SUSPEND);
++	usb_hcd_resume_root_hub(musb->hcd);
++	musb_root_disconnect(musb);
++	spin_unlock_irqrestore(&musb->lock, flags);
++
++	ark_musb_reset_port(musb);
++	/* cycling the supply can cause errors too */
++	flush_work(&glue->vbus_cycle_work);
++
++	spin_lock_irqsave(&musb->lock, flags);
++	glue->recovering = false;
++	spin_unlock_irqrestore(&musb->lock, flags);
++}
++
++static void ark_musb_port_fail_work(struct work_struct *work)
++{
++	struct ark_glue *glue = container_of(to_delayed_work(work),
++					     struct ark_glue, port_fail_work);
++	struct musb *musb = glue->musb;
++	unsigned long flags;
++	u32 port1_status;
++
++	/* This is armed from the generic USB core's port reset
++	 * (hub_port_reset() in drivers/usb/core/hub.c) whenever a port enable
++	 * attempt fails -- including transiently, during normal runtime, not
++	 * just at initial connect. The PERIPHERAL -> OTG cycle power-cycles the
++	 * port's VBUS -- a real, physical disconnect for whatever is currently
++	 * attached. If that happens to be the device currently serving as the
++	 * root filesystem (confirmed live on real hardware: root mounted over
++	 * USB, this fired during otherwise-normal boot, and the resulting VBUS
++	 * cycle disconnected it mid-boot, aborting the ext4 journal and forcing
++	 * a read-only remount), this recovery path does far more damage than
++	 * whatever transient issue triggered it.
++	 *
++	 * Only perform the disruptive reset if the port genuinely isn't
++	 * already enabled with a working connection -- a stuck/dead port has
++	 * nothing to lose here; an already-enabled one very much does.
++	 */
++	spin_lock_irqsave(&musb->lock, flags);
++	port1_status = musb->port1_status;
++	spin_unlock_irqrestore(&musb->lock, flags);
++
++	if (port1_status & USB_PORT_STAT_ENABLE) {
++		dev_dbg(musb->controller, "port already enabled, not resetting it\n");
++		return;
++	}
++
++	ark_musb_reset_port(musb);
++}
++
++static void ark_musb_port_enable_failed(struct musb *musb)
++{
++	mod_delayed_work(system_wq, &musb_to_glue(musb)->port_fail_work,
++			 msecs_to_jiffies(3000));
++}
++
++static int ark_musb_init(struct musb *musb)
++{
++	struct device *dev = musb->controller;
++	struct ark_glue *glue = musb_to_glue(musb);
++	struct platform_device *parent = to_platform_device(dev->parent);
++	int ret;
++	u8 val;
++
++	glue->musb = musb;
++
++	if (!musb->xceiv) {
++		struct device_node *phynode;
++		char name[16];
++
++		snprintf(name, sizeof(name), "usb%d-phy", parent->id);
++		phynode = of_find_node_by_name(NULL, name);
++		if (!phynode)
++			return dev_err_probe(dev, -ENODEV, "no %s node\n", name);
++
++		musb->xceiv = devm_usb_get_phy_by_node(&parent->dev, phynode, NULL);
++		of_node_put(phynode);
++		if (IS_ERR(musb->xceiv)) {
++			ret = PTR_ERR(musb->xceiv);
++			musb->xceiv = NULL;
++			return dev_err_probe(dev, ret, "failed to get %s\n", name);
++		}
++	}
++
++	timer_setup(&glue->timer, ark_musb_otg_timer, 0);
++
++	/* Reset the musb */
++	val = musb_readb(musb->ctrl_base, MUSB_POWER);
++	val |= MUSB_POWER_RESET;
++	musb_writeb(musb->ctrl_base, MUSB_POWER, val);
++
++	msleep(5);
++	musb->isr = ark_musb_interrupt;
++
++	if (glue->gpio_pwr >= 0) {
++		ret = devm_gpio_request_one(dev, glue->gpio_pwr,
++					    GPIOF_OUT_INIT_HIGH, "usb_pwr");
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request usb pwr gpio%d\n",
++					     glue->gpio_pwr);
++	}
++	if (glue->gpio_id >= 0) {
++		ret = devm_gpio_request_one(dev, glue->gpio_id,
++					    GPIOF_OUT_INIT_LOW, "usb_id");
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to request usb id gpio%d\n",
++					     glue->gpio_id);
++	}
++
++	return 0;
++}
++
++static int ark_musb_exit(struct musb *musb)
++{
++	struct ark_glue *glue = musb_to_glue(musb);
++
++	cancel_work_sync(&glue->recover_work);
++	cancel_delayed_work_sync(&glue->port_fail_work);
++	timer_shutdown_sync(&glue->timer);
++	cancel_work_sync(&glue->vbus_cycle_work);
++
++	/* delay, to avoid problems with module reload */
++	if (is_host_enabled(musb) && musb->xceiv->otg->default_a) {
++		int maxdelay = 2;
++		u8 devctl;
++
++		do {
++			devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++			if (!(devctl & MUSB_DEVCTL_VBUS))
++				break;
++			msleep(10);
++		} while (--maxdelay > 0);
++
++		/* in OTG mode, another host might be connected */
++		if (devctl & MUSB_DEVCTL_VBUS)
++			dev_dbg(musb->controller, "VBUS off timeout (devctl %02x)\n", devctl);
++	}
++
++	return 0;
++}
++
++/* Power-cycle the port's VBUS: off, 10 ms, back on, then 300 ms so a device
++ * that was already plugged in (e.g. a USB stick present at boot) has time to
++ * power back up and re-initialise before enumeration -- see the comment in
++ * ark_musb_set_mode()'s MUSB_OTG case. Sleeps; process context only.
++ */
++static void ark_musb_vbus_cycle(struct ark_glue *glue)
++{
++	gpio_set_value(glue->gpio_pwr, 0);
++	msleep(10);
++	gpio_set_value(glue->gpio_pwr, 1);
++	msleep(300);
++}
++
++static void ark_musb_vbus_cycle_work(struct work_struct *work)
++{
++	ark_musb_vbus_cycle(container_of(work, struct ark_glue, vbus_cycle_work));
++}
++
++/* ark_musb_set_mode() is called with musb->lock held and IRQs disabled
++ * (spin_lock_irqsave) from ark_musb_reset_port() and the sysfs "mode" store.
++ * The VBUS cycle used to busy-wait there with mdelay(10) + mdelay(300):
++ * ~310 ms with every interrupt off on this single-core SoC, stalling audio
++ * DMA, display vsync and the 1.5 Mbps Bluetooth UART whenever USB recovery
++ * ran. In that case run the cycle from a work item instead; at probe (IRQs
++ * enabled) still wait for it inline.
++ */
++static void ark_musb_start_vbus_cycle(struct ark_glue *glue)
++{
++	if (glue->gpio_pwr < 0)
++		return;
++
++	if (irqs_disabled() || in_interrupt())
++		schedule_work(&glue->vbus_cycle_work);
++	else
++		ark_musb_vbus_cycle(glue);
++}
++
++/* Drive the controller's ID input: high = B device, low = A device */
++static void ark_musb_set_id(struct ark_glue *glue, int high)
++{
++	u32 val;
++
++	if (glue->gpio_id >= 0) {
++		gpio_set_value(glue->gpio_id, high);
++	} else if (glue->usb_id_reg >= 0 && glue->usb_id_offset >= 0) {
++		val = readl(glue->sys_base + glue->usb_id_reg);
++		if (high)
++			val |= BIT(glue->usb_id_offset);
++		else
++			val &= ~BIT(glue->usb_id_offset);
++		writel(val, glue->sys_base + glue->usb_id_reg);
++	}
++}
++
++/* Pulse soft-reset bits (active low) in the system registers */
++static void ark_musb_soft_reset(struct ark_glue *glue, u32 bits)
++{
++	void __iomem *reg = glue->sys_base + glue->usb_softrest_reg_offset;
++
++	writel(readl(reg) & ~bits, reg);
++	mdelay(1);
++	writel(readl(reg) | bits, reg);
++	mdelay(1);
++}
++
++static void ark_musb_save_suspended_context(struct musb *musb)
++{
++	if (!musb->is_runtime_suspended)
++		return;
++
++	musb->context.power = musb_readb(musb->mregs, MUSB_POWER);
++	musb->context.intrusbe = musb_readb(musb->mregs, MUSB_INTRUSBE);
++	musb->context.devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++}
++
++static int ark_musb_set_mode(struct musb *musb, u8 mode)
++{
++	struct ark_glue *glue = musb_to_glue(musb);
++	u32 usb_bit = BIT(glue->usb_softrest_bit_offset);
++	u32 phy_bit = BIT(glue->usbphy_softrest_bit_offset);
++	u8 val;
++
++	switch (mode) {
++	case MUSB_HOST:
++		/*
++		 * Pure host-mode ports (dr_mode="host") never negotiate
++		 * an OTG role, so this used to be a no-op -- but that also
++		 * meant no VBUS power-cycle ever ran for this port. The
++		 * MUSB_OTG case's power-cycle isn't just about role
++		 * switching: it's what forces the SoC's hub controller to
++		 * see a fresh disconnect/reconnect edge. A device that's
++		 * already been continuously connected since before the
++		 * kernel booted (as confirmed happens here -- U-Boot's own
++		 * "usb 0:1" success moments earlier proves the device was
++		 * present and powered the whole time) never generates a
++		 * connect event on its own, so it was never enumerating at
++		 * all in host mode (confirmed on hardware: bus1's hub
++		 * registered with "1 port detected" but no device ever
++		 * appeared on it, while root wait for /dev/sda2 stalled
++		 * indefinitely). Do the same controller soft-reset + VBUS
++		 * power-cycle as MUSB_OTG below, just without the ID-pin
++		 * GPIO/role-state changes that only matter for role
++		 * switching. Do set the OTG state (MUSB_OTG's case does
++		 * too) even though a boot-time dr_mode="host" port
++		 * never needs it (is_otg_enabled() is false for it, so
++		 * ark_musb_otg_timer never arms in the first place) --
++		 * this case also runs when a genuinely dr_mode="otg"
++		 * port gets switched to "host" at runtime (e.g. via the
++		 * sysfs mode attribute), where port_mode stays MUSB_OTG
++		 * and that poll timer stays armed. Leaving state at
++		 * B_IDLE there would let the timer's B_IDLE branch try
++		 * to renegotiate a role change again on the next poll,
++		 * undoing this switch.
++		 */
++		dev_info(musb->controller, "switch host (no negotiation): gpio_id=%d gpio_pwr=%d\n",
++			 glue->gpio_id, glue->gpio_pwr);
++		musb_set_state(musb, OTG_STATE_A_HOST);
++		ark_musb_soft_reset(glue, usb_bit);
++		musb_writeb(musb->mregs, MUSB_INTRUSBE, 0xf4);
++		musb_writeb(musb->mregs, MUSB_DEVCTL, 0x99);
++		ark_musb_start_vbus_cycle(glue);
++		break;
++	case MUSB_PERIPHERAL:
++		dev_info(musb->controller, "switch peripheral: gpio_id=%d gpio_pwr=%d\n",
++			 glue->gpio_id, glue->gpio_pwr);
++		musb_set_state(musb, OTG_STATE_B_IDLE);
++		ark_musb_set_id(glue, 1);
++		ark_musb_soft_reset(glue, usb_bit | phy_bit);
++		musb_writeb(musb->mregs, MUSB_DEVCTL, 0x99);
++		musb_writeb(musb->mregs, MUSB_POWER, 0xf0);
++		musb_g_reset(musb);
++
++		val = musb_readb(musb->mregs, MUSB_INTRUSBE);
++		musb_writeb(musb->mregs, MUSB_INTRUSBE, val | MUSB_INTR_SUSPEND);
++		ark_musb_save_suspended_context(musb);
++		break;
++	case MUSB_OTG:
++		dev_info(musb->controller, "switch otg: gpio_id=%d gpio_pwr=%d\n",
++			 glue->gpio_id, glue->gpio_pwr);
++		musb_set_state(musb, OTG_STATE_A_HOST);
++		ark_musb_set_id(glue, 0);
++		ark_musb_soft_reset(glue, usb_bit);
++		musb_writeb(musb->mregs, MUSB_INTRUSBE, 0xf4);
++		musb_writeb(musb->mregs, MUSB_DEVCTL, 0x99);
++		/* If a device is already plugged into this port when
++		 * this VBUS power-cycle happens (e.g. a USB stick
++		 * present at boot), it loses power and has to fully
++		 * re-initialize internally before it can respond to
++		 * enumeration again -- confirmed on real hardware via
++		 * the stock application's own log, which shows several
++		 * seconds between insertion and the device being
++		 * usable, plus explicit open() retry logic on its side
++		 * for exactly this reason. With no settle time here the
++		 * generic USB core's own hotplug polling can end up never
++		 * re-noticing the device at all if it wasn't ready yet.
++		 * Give the device real time to power back up before driver
++		 * init continues: at probe the wait is inline; when called
++		 * with IRQs off it runs from a work item (see
++		 * ark_musb_start_vbus_cycle()).
++		 */
++		ark_musb_start_vbus_cycle(glue);
++		ark_musb_save_suspended_context(musb);
++		break;
++	default:
++		dev_err(glue->dev, "unsupported mode %d\n", mode);
++		return -EINVAL;
++	}
++
++	return 0;
++}
++
++static void ark_musb_set_vbus(struct musb *musb, int is_on)
++{
++	struct usb_otg *otg = musb->xceiv->otg;
++	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
++	bool a_device = true;
++	u8 devctl;
++
++	/* HDRC controls CPEN, but beware current surges during device
++	 * connect.  They can trigger transient overcurrent conditions
++	 * that must be ignored.
++	 */
++
++	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
++
++	if (is_on) {
++		if (musb_get_state(musb) == OTG_STATE_A_IDLE) {
++			/* start the session */
++			devctl |= MUSB_DEVCTL_SESSION;
++			musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
++			/*
++			 * Wait for the musb to set as A device to enable the VBUS
++			 */
++			while (musb_readb(musb->mregs, MUSB_DEVCTL) & MUSB_DEVCTL_BDEVICE) {
++				cpu_relax();
++
++				if (time_after(jiffies, timeout)) {
++					dev_err(musb->controller, "configured as A device timeout\n");
++					a_device = false;
++					break;
++				}
++			}
++
++			if (a_device && otg->set_vbus)
++				otg_set_vbus(otg, 1);
++		} else {
++			musb->is_active = 1;
++			otg->default_a = 1;
++			musb_set_state(musb, OTG_STATE_A_WAIT_VRISE);
++			devctl |= MUSB_DEVCTL_SESSION;
++			MUSB_HST_MODE(musb);
++		}
++	} else {
++		musb->is_active = 0;
++
++		/* NOTE:  we're skipping A_WAIT_VFALL -> A_IDLE and
++		 * jumping right to B_IDLE...
++		 */
++
++		otg->default_a = 0;
++		musb_set_state(musb, OTG_STATE_B_IDLE);
++		devctl &= ~MUSB_DEVCTL_SESSION;
++
++		MUSB_DEV_MODE(musb);
++	}
++
++	musb_writeb(musb->mregs, MUSB_DEVCTL, devctl);
++}
++
++static const struct musb_platform_ops musb_ark_ops = {
++	.init		= ark_musb_init,
++	.exit		= ark_musb_exit,
++	.quirks		= MUSB_INDEXED_EP | MUSB_DMA_INVENTRA | MUSB_ARKMICRO,
++#ifdef CONFIG_USB_INVENTRA_DMA
++	.dma_init	= musbhs_dma_controller_create,
++	.dma_exit	= musbhs_dma_controller_destroy,
++#endif
++	.enable		= ark_musb_enable,
++	.disable	= ark_musb_disable,
++	.set_mode	= ark_musb_set_mode,
++	.set_vbus	= ark_musb_set_vbus,
++	.port_enable_failed = ark_musb_port_enable_failed,
++	.fifo_mode	= 2,
++};
++
++static int get_int_prop(struct device_node *dn, const char *s)
++{
++	u32 val = 0;
++
++	of_property_read_u32(dn, s, &val);
++	return val;
++}
++
++static int get_musb_port_mode(struct device *dev)
++{
++	switch (usb_get_dr_mode(dev)) {
++	case USB_DR_MODE_HOST:
++		return MUSB_HOST;
++	case USB_DR_MODE_PERIPHERAL:
++		return MUSB_PERIPHERAL;
++	default:
++		return MUSB_OTG;
++	}
++}
++
++static int ark_musb_irq_resource(struct platform_device *pdev, const char *name,
++				 struct resource *res)
++{
++	int irq = platform_get_irq_byname(pdev, name);
++
++	if (irq < 0)
++		return irq;
++
++	res->start = irq;
++	res->end = irq;
++	res->flags = IORESOURCE_IRQ | irq_get_trigger_type(irq);
++	res->name = name;
++	return 0;
++}
++
++static int musb_ark_probe(struct platform_device *pdev)
++{
++	struct musb_hdrc_platform_data pdata = {};
++	struct device_node *dn = pdev->dev.of_node;
++	struct device *dev = &pdev->dev;
++	struct resource resources[3] = {};
++	struct musb_hdrc_config *config;
++	struct platform_device *plat_dev;
++	struct ark_glue *glue;
++	struct resource *res;
++	int ret;
++
++	glue = devm_kzalloc(dev, sizeof(*glue), GFP_KERNEL);
++	if (!glue)
++		return -ENOMEM;
++
++	glue->dev = dev;
++	INIT_WORK(&glue->vbus_cycle_work, ark_musb_vbus_cycle_work);
++	INIT_WORK(&glue->recover_work, ark_musb_recover_work);
++	INIT_DELAYED_WORK(&glue->port_fail_work, ark_musb_port_fail_work);
++
++	if (of_property_read_u32(dn, "gpio-id", &glue->gpio_id) ||
++	    of_property_read_u32(dn, "gpio-pwr", &glue->gpio_pwr) ||
++	    of_property_read_u32(dn, "sys-softrest-regoffset",
++				 &glue->usb_softrest_reg_offset) ||
++	    of_property_read_u32(dn, "usb-softrest-bitoffset",
++				 &glue->usb_softrest_bit_offset))
++		return dev_err_probe(dev, -EINVAL, "incomplete device tree node\n");
++
++	if (of_property_read_u32(dn, "usbphy-softrest-bitoffset",
++				 &glue->usbphy_softrest_bit_offset))
++		glue->usbphy_softrest_bit_offset = glue->usb_softrest_bit_offset + 1;
++
++	if (of_property_read_u32(dn, "usb-id-reg", &glue->usb_id_reg))
++		glue->usb_id_reg = -1;
++	if (of_property_read_u32(dn, "usb-id-offset", &glue->usb_id_offset))
++		glue->usb_id_offset = -1;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "no controller registers\n");
++	resources[0] = *res;
++
++	/* Shared with the other controller and other drivers: map, don't claim */
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
++	if (!res)
++		return dev_err_probe(dev, -EINVAL, "no system registers\n");
++	glue->sys_base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!glue->sys_base)
++		return -ENOMEM;
++
++	ret = ark_musb_irq_resource(pdev, "mc", &resources[1]);
++	if (ret)
++		return ret;
++	ret = ark_musb_irq_resource(pdev, "dma", &resources[2]);
++	if (ret)
++		return ret;
++
++	/* ark_musb_init() finds the PHY by this number */
++	ret = of_alias_get_id(dn, "usb");
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "no usb alias\n");
++	pdev->id = ret;
++
++	platform_set_drvdata(pdev, glue);
++
++	/* allocate the child platform device */
++	plat_dev = platform_device_alloc("musb-hdrc", pdev->id);
++	if (!plat_dev)
++		return -ENOMEM;
++
++	plat_dev->dev.parent		= dev;
++	plat_dev->dev.dma_mask		= &musb_dmamask;
++	plat_dev->dev.coherent_dma_mask	= musb_dmamask;
++	glue->plat_dev = plat_dev;
++
++	ret = platform_device_add_resources(plat_dev, resources, ARRAY_SIZE(resources));
++	if (ret)
++		goto err;
++
++	config = devm_kzalloc(dev, sizeof(*config), GFP_KERNEL);
++	if (!config) {
++		ret = -ENOMEM;
++		goto err;
++	}
++	pdata.config = config;
++	pdata.platform_ops = &musb_ark_ops;
++
++	config->num_eps = get_int_prop(dn, "num-eps");
++	config->ram_bits = get_int_prop(dn, "ram-bits");
++	config->multipoint = get_int_prop(dn, "multipoint") != 0;
++	pdata.mode = get_musb_port_mode(dev);
++	/* DT keeps this entry in mA, musb expects it as per USB spec */
++	pdata.power = get_int_prop(dn, "power") / 2;
++
++	config->maximum_speed = usb_get_maximum_speed(dev);
++	switch (config->maximum_speed) {
++	case USB_SPEED_LOW:
++	case USB_SPEED_FULL:
++		break;
++	default:
++		config->maximum_speed = USB_SPEED_HIGH;
++		break;
++	}
++
++	ret = platform_device_add_data(plat_dev, &pdata, sizeof(pdata));
++	if (ret)
++		goto err;
++
++	ret = platform_device_add(plat_dev);
++	if (ret) {
++		dev_err(dev, "Failed to register musb device\n");
++		goto err;
++	}
++
++	return 0;
++
++err:
++	platform_device_put(plat_dev);
++	return ret;
++}
++
++static void musb_ark_remove(struct platform_device *pdev)
++{
++	struct ark_glue *glue = platform_get_drvdata(pdev);
++
++	platform_device_unregister(glue->plat_dev);
++}
++
++static const struct of_device_id musb_ark_of_match[] = {
++	{ .compatible = "arkmicro,ark-musb" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, musb_ark_of_match);
++
++static struct platform_driver musb_ark_driver = {
++	.probe		= musb_ark_probe,
++	.remove		= musb_ark_remove,
++	.driver		= {
++		.name		= "musb-ark",
++		.of_match_table	= musb_ark_of_match,
++	},
++};
++module_platform_driver(musb_ark_driver);
++
++MODULE_DESCRIPTION("ARKMICRO MUSB Glue Layer");
++MODULE_AUTHOR("Arkmicro");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/usb/musb/musb_core.c b/drivers/usb/musb/musb_core.c
+index 00c66f291..cae2e8976 100644
+--- a/drivers/usb/musb/musb_core.c
++++ b/drivers/usb/musb/musb_core.c
+@@ -886,6 +886,10 @@ static void musb_handle_intr_connect(struct musb *musb, u8 devctl, u8 int_usb)
+ {
+ 	struct usb_hcd *hcd = musb->hcd;
+ 
++	/* the glue may have reset the controller under a running transfer */
++	if (musb_is_arkmicro(musb))
++		musb_host_release_dma_channels(musb);
++
+ 	musb->is_active = 1;
+ 	musb->ep0_stage = MUSB_EP0_START;
+ 
+diff --git a/drivers/usb/musb/musb_core.h b/drivers/usb/musb/musb_core.h
+index 91b5b6b66..12c605fed 100644
+--- a/drivers/usb/musb/musb_core.h
++++ b/drivers/usb/musb/musb_core.h
+@@ -140,9 +140,11 @@ struct musb_io;
+  * @pre_root_reset_end: called before the root usb port reset flag gets cleared
+  * @post_root_reset_end: called after the root usb port reset flag gets cleared
+  * @phy_callback: optional callback function for the phy to call
++ * @port_enable_failed: called when the root port would not enable after a reset
+  */
+ struct musb_platform_ops {
+ 
++#define MUSB_ARKMICRO		BIT(10)
+ #define MUSB_G_NO_SKB_RESERVE	BIT(9)
+ #define MUSB_DA8XX		BIT(8)
+ #define MUSB_PRESERVE_SESSION	BIT(7)
+@@ -190,6 +192,7 @@ struct musb_platform_ops {
+ 	void	(*post_root_reset_end)(struct musb *musb);
+ 	int	(*phy_callback)(enum musb_vbus_id_status status);
+ 	void	(*clear_ep_rxintr)(struct musb *musb, int epnum);
++	void	(*port_enable_failed)(struct musb *musb);
+ };
+ 
+ /*
+@@ -592,6 +595,11 @@ static inline void musb_platform_clear_ep_rxintr(struct musb *musb, int epnum)
+ 		musb->ops->clear_ep_rxintr(musb, epnum);
+ }
+ 
++static inline bool musb_is_arkmicro(struct musb *musb)
++{
++	return musb->ops->quirks & MUSB_ARKMICRO;
++}
++
+ static inline void musb_set_state(struct musb *musb,
+ 				  enum usb_otg_state otg_state)
+ {
+diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+index caf4d4cd4..05eee1086 100644
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -2097,3 +2097,4 @@ __acquires(musb->lock)
+ 	/* start with default limits on VBUS power draw */
+ 	(void) musb_gadget_vbus_draw(&musb->g, 8);
+ }
++EXPORT_SYMBOL_GPL(musb_g_reset);
+diff --git a/drivers/usb/musb/musb_host.c b/drivers/usb/musb/musb_host.c
+index 40f51c388..eaae3e0f9 100644
+--- a/drivers/usb/musb/musb_host.c
++++ b/drivers/usb/musb/musb_host.c
+@@ -22,6 +22,15 @@
+ #include "musb_host.h"
+ #include "musb_trace.h"
+ 
++/*
++ * ARK1668: NAK limit for the control and bulk endpoints of mass-storage
++ * devices. Other devices have no NAK limit. The error paths below also use
++ * this value to tell the two apart: a storage device gets its error reported,
++ * so that usb-storage can reset it; for anything else (phones, network
++ * adapters) the controller is told to try again.
++ */
++#define ARK_STORAGE_INTERVAL	0x10
++
+ /* MUSB HOST status 22-mar-2006
+  *
+  * - There's still lots of partial code duplication for fault paths, so
+@@ -530,6 +539,11 @@ musb_rx_reinit(struct musb *musb, struct musb_qh *qh, u8 epnum)
+ 			csr = musb_readw(ep->regs, MUSB_TXCSR);
+ 			musb_writew(ep->regs, MUSB_TXCSR,
+ 				    csr | MUSB_TXCSR_FRCDATATOG);
++			if (musb_is_arkmicro(musb)) {
++				csr = musb_readw(ep->regs, MUSB_TXCSR);
++				csr &= ~MUSB_TXCSR_MODE;
++				musb_writew(ep->regs, MUSB_TXCSR, csr);
++			}
+ 		}
+ 
+ 		/*
+@@ -542,12 +556,16 @@ musb_rx_reinit(struct musb *musb, struct musb_qh *qh, u8 epnum)
+ 
+ 	/* scrub all previous state, clearing toggle */
+ 	}
+-	csr = musb_readw(ep->regs, MUSB_RXCSR);
+-	if (csr & MUSB_RXCSR_RXPKTRDY)
+-		WARNING("rx%d, packet/%d ready?\n", ep->epnum,
+-			musb_readw(ep->regs, MUSB_RXCOUNT));
+ 
+-	musb_h_flush_rxfifo(ep, MUSB_RXCSR_CLRDATATOG);
++	/* ARK1668: leave a shared FIFO alone; musb_ep_program() clears the toggle */
++	if (!musb_is_arkmicro(musb) || !ep->is_shared_fifo) {
++		csr = musb_readw(ep->regs, MUSB_RXCSR);
++		if (csr & MUSB_RXCSR_RXPKTRDY)
++			WARNING("rx%d, packet/%d ready?\n", ep->epnum,
++				musb_readw(ep->regs, MUSB_RXCOUNT));
++
++		musb_h_flush_rxfifo(ep, MUSB_RXCSR_CLRDATATOG);
++	}
+ 
+ 	/* target addr and (for multipoint) hub addr/port */
+ 	if (musb->is_multipoint) {
+@@ -582,6 +600,12 @@ static void musb_tx_dma_set_mode_mentor(struct musb_hw_ep *hw_ep,
+ 	if (*length > channel->max_len)
+ 		*length = channel->max_len;
+ 
++	/* ARK1668: one FIFO load per DMA */
++	if (musb_is_arkmicro(hw_ep->musb))
++		*length = min_t(u32, *length,
++				can_bulk_split(hw_ep->musb, qh->type) ?
++				hw_ep->max_packet_sz_tx : pkt_size);
++
+ 	csr = musb_readw(epio, MUSB_TXCSR);
+ 	if (*length > pkt_size) {
+ 		*mode = 1;
+@@ -842,6 +866,8 @@ static void musb_ep_program(struct musb *musb, u8 epnum,
+ 		if (hw_ep->rx_reinit) {
+ 			musb_rx_reinit(musb, qh, epnum);
+ 			csr |= musb->io.set_toggle(qh, is_out, urb);
++			if (musb_is_arkmicro(musb) && !csr)
++				csr = MUSB_RXCSR_CLRDATATOG;
+ 
+ 			if (qh->type == USB_ENDPOINT_XFER_INT)
+ 				csr |= MUSB_RXCSR_DISNYET;
+@@ -1122,7 +1148,8 @@ irqreturn_t musb_h_ep0_irq(struct musb *musb)
+ 			musb_h_ep0_flush_fifo(hw_ep);
+ 		}
+ 
+-		musb_writeb(epio, MUSB_NAKLIMIT0, 0);
++		musb_writeb(epio, MUSB_NAKLIMIT0,
++			    musb_is_arkmicro(musb) && qh ? qh->intv_reg : 0);
+ 
+ 		/* clear it */
+ 		musb_writew(epio, MUSB_CSR0, 0);
+@@ -1191,6 +1218,20 @@ irqreturn_t musb_h_ep0_irq(struct musb *musb)
+ 
+ #endif
+ 
++/*
++ * After DMA the core never sends the zero-length packet that URB_ZERO_PACKET
++ * asks for. The Wi-Fi driver (rtw88) needs it to mark the end of a transfer
++ * whose length is a multiple of the packet size. segsize is 0 once it is sent.
++ */
++static bool musb_ark_needs_zlp(struct musb *musb, struct urb *urb,
++			       struct musb_qh *qh)
++{
++	return musb_is_arkmicro(musb) && usb_pipebulk(urb->pipe) &&
++	       (urb->transfer_flags & URB_ZERO_PACKET) &&
++	       urb->transfer_buffer_length && qh->segsize &&
++	       !(urb->transfer_buffer_length % qh->maxpacket);
++}
++
+ /* Service a Tx-Available or dma completion irq for the endpoint */
+ void musb_host_tx(struct musb *musb, u8 epnum)
+ {
+@@ -1235,6 +1276,14 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 		/* (NON-ISO) dma was disabled, fifo flushed */
+ 		musb_dbg(musb, "TX 3strikes on ep=%d", epnum);
+ 
++		if (musb_is_arkmicro(musb)) {
++			musb_writew(epio, MUSB_TXCSR,
++				    MUSB_TXCSR_H_WZC_BITS |
++				    MUSB_TXCSR_TXPKTRDY);
++			if (qh->intv_reg != ARK_STORAGE_INTERVAL)
++				return;
++		}
++
+ 		status = -ETIMEDOUT;
+ 
+ 	} else if (tx_csr & MUSB_TXCSR_H_NAKTIMEOUT) {
+@@ -1282,7 +1331,8 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 		musb_writew(epio, MUSB_TXCSR, tx_csr);
+ 		/* REVISIT may need to clear FLUSHFIFO ... */
+ 		musb_writew(epio, MUSB_TXCSR, tx_csr);
+-		musb_writeb(epio, MUSB_TXINTERVAL, 0);
++		musb_writeb(epio, MUSB_TXINTERVAL,
++			    musb_is_arkmicro(musb) ? qh->intv_reg : 0);
+ 
+ 		done = true;
+ 	}
+@@ -1375,7 +1425,8 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 				offset = d->offset;
+ 				length = d->length;
+ 			}
+-		} else if (dma && urb->transfer_buffer_length == qh->offset) {
++		} else if (dma && urb->transfer_buffer_length == qh->offset &&
++			   !musb_ark_needs_zlp(musb, urb, qh)) {
+ 			done = true;
+ 		} else {
+ 			/* see if we need to send more data, or ZLP */
+@@ -1408,6 +1459,13 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 		urb->actual_length = qh->offset;
+ 		musb_advance_schedule(musb, urb, hw_ep, USB_DIR_OUT);
+ 		return;
++	} else if (transfer_pending && dma && !length) {
++		/* the zero-length packet goes out by PIO, below */
++		dma->actual_len = 0;
++		tx_csr = musb_readw(epio, MUSB_TXCSR);
++		tx_csr &= ~(MUSB_TXCSR_AUTOSET | MUSB_TXCSR_DMAENAB |
++			    MUSB_TXCSR_DMAMODE | MUSB_TXCSR_TXPKTRDY);
++		musb_writew(epio, MUSB_TXCSR, tx_csr | MUSB_TXCSR_H_WZC_BITS);
+ 	} else if ((usb_pipeisoc(pipe) || transfer_pending) && dma) {
+ 		if (musb_tx_dma_program(musb->dma_controller, hw_ep, qh, urb,
+ 				offset, length)) {
+@@ -1455,8 +1513,10 @@ void musb_host_tx(struct musb *musb, u8 epnum)
+ 	qh->segsize = length;
+ 
+ 	musb_ep_select(mbase, epnum);
++	/* ARK1668: keep the other bits, MODE above all */
++	tx_csr = musb_is_arkmicro(musb) ? musb_readw(epio, MUSB_TXCSR) : 0;
+ 	musb_writew(epio, MUSB_TXCSR,
+-			MUSB_TXCSR_H_WZC_BITS | MUSB_TXCSR_TXPKTRDY);
++		    tx_csr | MUSB_TXCSR_H_WZC_BITS | MUSB_TXCSR_TXPKTRDY);
+ }
+ 
+ #ifdef CONFIG_USB_TI_CPPI41_DMA
+@@ -1645,6 +1705,11 @@ static int musb_rx_dma_in_inventra_cppi41(struct dma_controller *dma,
+ 	} else {
+ 		length = rx_count;
+ 		buf = urb->transfer_dma + urb->actual_length;
++
++		/* never let a long packet run past the end of the buffer */
++		if (musb_is_arkmicro(musb))
++			length = min_t(u32, length, urb->transfer_buffer_length -
++						    urb->actual_length);
+ 	}
+ 
+ 	channel->desired_mode = 0;
+@@ -1722,6 +1787,15 @@ static inline int musb_rx_dma_in_inventra_cppi41(struct dma_controller *dma,
+ }
+ #endif
+ 
++/* ARK1668: throw away what the RX FIFO holds and ask for a packet again */
++static void musb_ark_rx_restart(void __iomem *epio)
++{
++	musb_writew(epio, MUSB_RXCSR,
++		    musb_readw(epio, MUSB_RXCSR) | MUSB_RXCSR_FLUSHFIFO);
++	musb_writew(epio, MUSB_RXCSR,
++		    musb_readw(epio, MUSB_RXCSR) | MUSB_RXCSR_H_REQPKT);
++}
++
+ /*
+  * Service an RX interrupt for the given IN endpoint; docs cover bulk, iso,
+  * and high-bandwidth IN transfer cases.
+@@ -1773,6 +1847,19 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 		/* stall; record URB status */
+ 		status = -EPIPE;
+ 
++	} else if ((rx_csr & MUSB_RXCSR_H_ERROR) && musb_is_arkmicro(musb)) {
++		musb_dbg(musb, "end %d RX proto error", epnum);
++
++		rx_csr |= MUSB_RXCSR_H_WZC_BITS;
++		rx_csr &= ~MUSB_RXCSR_H_ERROR;
++		musb_writew(epio, MUSB_RXCSR, rx_csr);
++		musb_ark_rx_restart(epio);
++		musb_writeb(epio, MUSB_RXINTERVAL, qh->intv_reg);
++
++		if (qh->intv_reg != ARK_STORAGE_INTERVAL)
++			goto finish;
++		status = -ETIMEDOUT;
++
+ 	} else if (rx_csr & MUSB_RXCSR_H_ERROR) {
+ 		dev_err_ratelimited(musb->controller,
+ 				    "ep%d RX three-strikes error\n", epnum);
+@@ -1820,6 +1907,15 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 				return;
+ 			}
+ 			musb_ep_select(mbase, epnum);
++			if (musb_is_arkmicro(musb)) {
++				/* stop, clear the timeout, start again */
++				rx_csr &= ~MUSB_RXCSR_H_REQPKT;
++				musb_writew(epio, MUSB_RXCSR, rx_csr);
++				rx_csr &= ~MUSB_RXCSR_DATAERROR;
++				musb_writew(epio, MUSB_RXCSR, rx_csr);
++				musb_ark_rx_restart(epio);
++				goto finish;
++			}
+ 			rx_csr |= MUSB_RXCSR_H_WZC_BITS;
+ 			rx_csr &= ~MUSB_RXCSR_DATAERROR;
+ 			musb_writew(epio, MUSB_RXCSR, rx_csr);
+@@ -1845,7 +1941,8 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 			xfer_len = dma->actual_len;
+ 		}
+ 		musb_h_flush_rxfifo(hw_ep, MUSB_RXCSR_CLRDATATOG);
+-		musb_writeb(epio, MUSB_RXINTERVAL, 0);
++		musb_writeb(epio, MUSB_RXINTERVAL,
++			    musb_is_arkmicro(musb) ? qh->intv_reg : 0);
+ 		done = true;
+ 		goto finish;
+ 	}
+@@ -1936,6 +2033,10 @@ void musb_host_rx(struct musb *musb, u8 epnum)
+ 			if (musb_rx_dma_in_inventra_cppi41(c, hw_ep, qh, urb,
+ 							   xfer_len, iso_err))
+ 				goto finish;
++
++			/* ARK1668: the channel is gone, read this packet by PIO */
++			if (musb_is_arkmicro(musb))
++				dma = NULL;
+ 			else
+ 				dev_err(musb->controller, "error: rx_dma failed\n");
+ 		}
+@@ -2093,7 +2194,7 @@ static int musb_schedule(
+ 		 * NAK timeout interval is 8 (128 uframe or 16ms) for HS and
+ 		 * 4 (8 frame or 8ms) for FS device.
+ 		 */
+-		if (qh->dev)
++		if (qh->dev && (is_in || !musb_is_arkmicro(musb)))
+ 			qh->intv_reg =
+ 				(USB_SPEED_HIGH == qh->dev->speed) ? 8 : 4;
+ 		goto success;
+@@ -2122,6 +2223,15 @@ static int musb_schedule(
+ 	return 0;
+ }
+ 
++static bool musb_is_storage(struct usb_device *udev)
++{
++	struct usb_host_config *config = udev->actconfig;
++
++	return config && config->interface[0] &&
++	       config->interface[0]->cur_altsetting->desc.bInterfaceClass ==
++	       USB_CLASS_MASS_STORAGE;
++}
++
+ static int musb_urb_enqueue(
+ 	struct usb_hcd			*hcd,
+ 	struct urb			*urb,
+@@ -2255,6 +2365,8 @@ static int musb_urb_enqueue(
+ 		 * The upside of disabling it is simpler transfer scheduling.
+ 		 */
+ 		interval = 0;
++		if (musb_is_arkmicro(musb) && musb_is_storage(urb->dev))
++			interval = ARK_STORAGE_INTERVAL;
+ 	}
+ 	qh->intv_reg = interval;
+ 
+@@ -2671,6 +2783,14 @@ static void musb_unmap_urb_for_dma(struct usb_hcd *hcd, struct urb *urb)
+ }
+ #endif /* !CONFIG_MUSB_PIO_ONLY */
+ 
++static void musb_port_enable_failed(struct usb_hcd *hcd)
++{
++	struct musb *musb = hcd_to_musb(hcd);
++
++	if (musb->ops->port_enable_failed)
++		musb->ops->port_enable_failed(musb);
++}
++
+ static const struct hc_driver musb_hc_driver = {
+ 	.description		= "musb-hcd",
+ 	.product_desc		= "MUSB HDRC host driver",
+@@ -2699,10 +2819,33 @@ static const struct hc_driver musb_hc_driver = {
+ 	.hub_control		= musb_hub_control,
+ 	.bus_suspend		= musb_bus_suspend,
+ 	.bus_resume		= musb_bus_resume,
++	.port_enable_failed	= musb_port_enable_failed,
+ 	/* .start_port_reset	= NULL, */
+ 	/* .hub_irq_enable	= NULL, */
+ };
+ 
++/* Drop every endpoint's DMA channel; they are allocated again when needed. */
++void musb_host_release_dma_channels(struct musb *musb)
++{
++	struct dma_controller *c = musb->dma_controller;
++	struct musb_hw_ep *hw_ep;
++	int i;
++
++	if (!is_dma_capable() || !c)
++		return;
++
++	for (i = 0, hw_ep = musb->endpoints; i < musb->nr_endpoints; i++, hw_ep++) {
++		if (hw_ep->rx_channel) {
++			c->channel_release(hw_ep->rx_channel);
++			hw_ep->rx_channel = NULL;
++		}
++		if (hw_ep->tx_channel) {
++			c->channel_release(hw_ep->tx_channel);
++			hw_ep->tx_channel = NULL;
++		}
++	}
++}
++
+ int musb_host_alloc(struct musb *musb)
+ {
+ 	struct device	*dev = musb->controller;
+diff --git a/drivers/usb/musb/musb_host.h b/drivers/usb/musb/musb_host.h
+index 63298bd23..3ecd2e5a1 100644
+--- a/drivers/usb/musb/musb_host.h
++++ b/drivers/usb/musb/musb_host.h
+@@ -60,6 +60,7 @@ extern void musb_host_cleanup(struct musb *);
+ extern void musb_host_tx(struct musb *, u8);
+ extern void musb_host_rx(struct musb *, u8);
+ extern void musb_root_disconnect(struct musb *musb);
++extern void musb_host_release_dma_channels(struct musb *musb);
+ extern void musb_host_free(struct musb *);
+ extern void musb_host_resume_root_hub(struct musb *musb);
+ extern void musb_host_poke_root_hub(struct musb *musb);
+@@ -92,6 +93,7 @@ static inline void musb_host_free(struct musb *musb)		{}
+ static inline void musb_host_tx(struct musb *musb, u8 epnum)	{}
+ static inline void musb_host_rx(struct musb *musb, u8 epnum)	{}
+ static inline void musb_root_disconnect(struct musb *musb)	{}
++static inline void musb_host_release_dma_channels(struct musb *musb)	{}
+ static inline void musb_host_resume_root_hub(struct musb *musb)	{}
+ static inline void musb_host_poke_root_hub(struct musb *musb)	{}
+ static inline int musb_port_suspend(struct musb *musb, bool do_suspend)
+diff --git a/drivers/usb/musb/musbhsdma.c b/drivers/usb/musb/musbhsdma.c
+index 7acd16358..3196091df 100644
+--- a/drivers/usb/musb/musbhsdma.c
++++ b/drivers/usb/musb/musbhsdma.c
+@@ -104,7 +104,7 @@ static struct dma_channel *dma_channel_allocate(struct dma_controller *c,
+ 	struct dma_channel *channel = NULL;
+ 	u8 bit;
+ 
+-	for (bit = 0; bit < MUSB_HSDMA_CHANNELS; bit++) {
++	for (bit = 0; bit < controller->channel_count; bit++) {
+ 		if (!(controller->used_channels & (1 << bit))) {
+ 			controller->used_channels |= (1 << bit);
+ 			musb_channel = &(controller->channel[bit]);
+@@ -115,7 +115,8 @@ static struct dma_channel *dma_channel_allocate(struct dma_controller *c,
+ 			channel = &(musb_channel->channel);
+ 			channel->private_data = musb_channel;
+ 			channel->status = MUSB_DMA_STATUS_FREE;
+-			channel->max_len = 0x100000;
++			channel->max_len = musb_is_arkmicro(hw_ep->musb) ?
++						0x400 : 0x100000;
+ 			/* Tx => mode 1; Rx => mode 0 */
+ 			channel->desired_mode = transmit;
+ 			channel->actual_len = 0;
+@@ -289,7 +290,7 @@ irqreturn_t dma_controller_irq(int irq, void *private_data)
+ 	if (!int_hsdma) {
+ 		musb_dbg(musb, "spurious DMA irq");
+ 
+-		for (bchannel = 0; bchannel < MUSB_HSDMA_CHANNELS; bchannel++) {
++		for (bchannel = 0; bchannel < controller->channel_count; bchannel++) {
+ 			musb_channel = (struct musb_dma_channel *)
+ 					&(controller->channel[bchannel]);
+ 			channel = &musb_channel->channel;
+@@ -307,7 +308,7 @@ irqreturn_t dma_controller_irq(int irq, void *private_data)
+ 			goto done;
+ 	}
+ 
+-	for (bchannel = 0; bchannel < MUSB_HSDMA_CHANNELS; bchannel++) {
++	for (bchannel = 0; bchannel < controller->channel_count; bchannel++) {
+ 		if (int_hsdma & (1 << bchannel)) {
+ 			musb_channel = (struct musb_dma_channel *)
+ 					&(controller->channel[bchannel]);
+@@ -399,7 +400,8 @@ dma_controller_alloc(struct musb *musb, void __iomem *base)
+ 	if (!controller)
+ 		return NULL;
+ 
+-	controller->channel_count = MUSB_HSDMA_CHANNELS;
++	controller->channel_count = musb_is_arkmicro(musb) ?
++					4 : MUSB_HSDMA_CHANNELS;
+ 	controller->private_data = musb;
+ 	controller->base = base;
+ 
+diff --git a/include/linux/usb/hcd.h b/include/linux/usb/hcd.h
+index ac95e7c89..7422176c8 100644
+--- a/include/linux/usb/hcd.h
++++ b/include/linux/usb/hcd.h
+@@ -400,6 +400,8 @@ struct hc_driver {
+ 	int	(*find_raw_port_number)(struct usb_hcd *, int);
+ 	/* Call for power on/off the port if necessary */
+ 	int	(*port_power)(struct usb_hcd *hcd, int portnum, bool enable);
++	/* Called when a USB 2 port would not enable after a reset */
++	void	(*port_enable_failed)(struct usb_hcd *hcd);
+ 	/* Call for SINGLE_STEP_SET_FEATURE Test for USB2 EH certification */
+ #define EHSET_TEST_SINGLE_STEP_SET_FEATURE 0x06
+ 	int	(*submit_single_step_set_feature)(struct usb_hcd *,

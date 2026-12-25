@@ -12,7 +12,7 @@ This is the Linux system underneath
 
 | | Main repository | This repository |
 |---|---|---|
-| **Contains** | The interface and Android Auto, startup scripts, settings, the image builder | Linux 4.19.192, U-Boot 2018.07, Buildroot |
+| **Contains** | The interface and Android Auto, startup scripts, settings, the image builder | Patches for Linux 6.18, U-Boot 2018.07, Buildroot |
 | **Produces** | The finished SD card or USB image | The parts below, which the image builder picks up |
 
 Keep both in the same folder, with these names:
@@ -28,7 +28,7 @@ take their files from `../prado-firmware-reconstruction/tools/`.
 
 | Part | Built by, here | Or from the main repository | Used by the image |
 |---|---|---|---|
-| Kernel and modules | `./build_kernel.sh` | `make kernel` (also builds the GPU driver) | `linux/arch/arm/boot/zImage`, the board's `.dtb`, `compiled_modules/` |
+| Kernel and modules | `./build_kernel.sh` | `make kernel` | `kernel/build/` and `kernel/modules/` |
 | U-Boot | `./build_uboot.sh` | `make uboot` | `u-boot/u-boot.bin`; the image builder adds the ARK header |
 | Base system | `cd buildroot && make BR2_EXTERNAL=../buildroot-external` | `make rootfs` | `buildroot/output/images/rootfs.tar` |
 
@@ -39,7 +39,8 @@ to an exact commit of this one:
 git -C ../linux-arkmicro rev-parse HEAD > image/linux-arkmicro.rev    # run in the main repository
 ```
 
-It's based on ArkMicro's own SDK (`RD_Software/linux-arkmicro`). The processor is a plain **ARK1668**
+It's based on ArkMicro's own SDK, found through
+[Wh1terat/linux-arkmicro](https://github.com/Wh1terat/linux-arkmicro). The processor is a plain **ARK1668**
 (Cortex-A5) and the board target is `ark1668_limcet_p305`. The ARK1668E is a different chip, used by other
 boards in this tree.
 
@@ -56,25 +57,21 @@ ARK-header patch routine:
 
 ```bash
 ./build_uboot.sh    # -> u-boot/UBOOT.BIN (ARK header already injected)
-./build_kernel.sh   # -> zImage.w_dtb, compiled_modules/
+./build_kernel.sh   # -> kernel/build/, kernel/modules/
 ```
 
-Both default to an incremental build (skip `defconfig` if `.config`
-already exists, use `nproc` jobs). `--clean` forces `make mrproper` first,
-`--defconfig` forces reapplying the board defconfig even with an existing
-`.config`, `-j N` overrides the job count. `--help` on either for details.
+Both build only what changed. `--clean` starts again, `-j N` sets the number of processors, and `--help` lists
+the options.
 
 ## Source tree layout
 
 ```
 linux-arkmicro/
-├── linux/                      ← kernel source (4.19.192)
+├── kernel/                     ← patches and settings for Linux 6.18, see its README
 ├── u-boot/                     ← bootloader source (2018.07)
 ├── buildroot/, buildroot-2021.02.2/, buildroot-external/
 │   └── toolchain/              ← cross-compiler lives here
-├── compiled_modules/           ← kernel module install output (INSTALL_MOD_PATH)
-├── zImage.w_dtb                ← final boot image (zImage + DTB appended)
-└── env.source                  ← sets up CROSS_COMPILE/ARCH/PATH, see below
+└── env.source                  ← sets up the U-Boot compiler, see below
 ```
 
 ## Dependencies
@@ -87,7 +84,8 @@ addresses, checksums and changes.
 
 | Download | Used for | From |
 |---|---|---|
-| Linaro GCC 7.3.1-2018.05 ✔ | Kernel and U-Boot | [This repository's `toolchain` release](https://github.com/yogihybo/linux-arkmicro/releases/tag/toolchain), because Linaro no longer offers it |
+| Bootlin `armv7-eabihf--glibc--stable-2024.02-1` (GCC 12.3.0) ✔ | Kernel | [toolchains.bootlin.com](https://toolchains.bootlin.com/) |
+| Linaro GCC 7.3.1-2018.05 ✔ | U-Boot | [This repository's `toolchain` release](https://github.com/yogihybo/linux-arkmicro/releases/tag/toolchain), because Linaro no longer offers it |
 | Bootlin `armv7-eabihf--glibc--stable-2020.02-1` (GCC 8.4.0) | Base system, `custom_ui` and Android Auto | [toolchains.bootlin.com](https://toolchains.bootlin.com/) |
 
 **Source packages,** in `buildroot-external/local-src/`. They replace the older versions that come with
@@ -114,36 +112,14 @@ its `tools/` folder, so it has to be next to this one, with the name shown above
 
 ## Toolchain
 
-This repo builds three things, and they deliberately use **two different
-toolchains** — not an inconsistency, see "Filesystem images" below for
-why:
+Each part has its own compiler, because each needs a different age of one. They don't have to match: the
+kernel and U-Boot use no C library.
 
-| | Toolchain | glibc | Selected via |
-|---|---|---|---|
-| Kernel + U-Boot | Linaro GCC `arm-linux-gnueabihf` 7.3.1-2018.05 (or 7.4.1) | N/A — freestanding, no libc linkage | `env.source` |
-| `dyn` rootfs (Buildroot) | Bootlin `armv7-eabihf--glibc--stable-2020.02-1`, GCC 8.4.0 | 2.30 | `ark1668_ft_dyn_defconfig`'s `BR2_TOOLCHAIN_EXTERNAL_PATH` |
-
-Kernel/U-Boot's Linaro toolchain lives at
-`buildroot-external/toolchain/gcc-linaro-*/bin/`. Source the environment
-script before any kernel/U-Boot build command — it picks whichever of
-the two Linaro versions is actually present and puts it on `$PATH`:
-
-```bash
-source env.source
-```
-
-The `dyn` rootfs's Bootlin toolchain lives at
-`buildroot-external/toolchain/armv7-eabihf--glibc--stable-2020.02-1/`
-and is picked up automatically by Buildroot itself — no `env.source`
-involved, no manual `$PATH` step. It's a different toolchain from the
-kernel/U-Boot one because it has to be: Buildroot's own
-toolchain-relocatability gate rejects Debian-style non-relocatable
-toolchains outright, and this Buildroot version's own GCC-major-version
-gate tops out at GCC 8.x, which ruled out reusing a newer toolchain
-here too. Since the kernel and U-Boot never link glibc, there's no
-correctness requirement for the two toolchains to match — this is a
-confirmed-fine, deliberate split, not something that needs
-reconciling.
+| | Compiler | Why |
+|---|---|---|
+| Kernel | Bootlin 2024.02-1, GCC 12.3.0 | Linux 6.18 needs GCC 8 or newer |
+| U-Boot | Linaro 7.3.1-2018.05 | U-Boot 2018.07 is from that time. `source env.source` selects it |
+| Base system | Bootlin 2020.02-1, GCC 8.4.0, glibc 2.30 | The newest this Buildroot version accepts |
 
 Host packages needed:
 
@@ -159,76 +135,8 @@ failures.)
 
 ## Kernel
 
-Board target is `ark1668_defconfig` (generic — board specificity comes from
-the `ark1668_limcet_p305.dtb` device tree, not a separate kernel defconfig).
-
-```bash
-source env.source
-cd linux
-
-# Full clean build
-make ark1668_defconfig
-make olddefconfig
-make -j$(nproc) zImage
-make -j$(nproc) modules
-make modules_install INSTALL_MOD_PATH=../compiled_modules
-
-# Incremental rebuild (after config/source changes)
-make -j$(nproc) zImage modules && make modules_install INSTALL_MOD_PATH=../compiled_modules
-
-# Device tree blobs only
-make dtbs
-
-# Boot image: the ARK1668 bootloader expects the DTB appended directly to
-# the end of the compressed zImage
-cat arch/arm/boot/zImage arch/arm/boot/dts/ark1668_limcet_p305.dtb > ../zImage.w_dtb
-```
-
-The main repository's image builder finds `arch/arm/boot/zImage`, the `.dtb` and `compiled_modules/` by itself
-when the two repositories are side by side, so there's nothing to copy.
-
-### `.config` vs `ark1668_defconfig`
-
-`linux/.config` is gitignored and is never committed —
-`arch/arm/configs/ark1668_defconfig` is the *only* version-controlled
-source of truth for kernel config. `build_kernel.sh` (and
-`make ark1668_defconfig` above) only applies that defconfig when
-`.config` doesn't already exist; it's skipped on every subsequent
-incremental build.
-
-This means an interactive config change (`make menuconfig`,
-`./scripts/config --enable X`) that isn't also captured back into
-`ark1668_defconfig` will silently disappear the next time the
-defconfig gets re-applied (fresh checkout, `build_kernel.sh
---defconfig`, a new dev machine, CI) — no warning, no diff, no log.
-
-**Workflow for any kernel config change:**
-
-1. Test against the live `.config` first —
-   `./scripts/config --enable/--module/--disable SYMBOL`, or
-   `make menuconfig`, then `make ARCH=arm olddefconfig` to resolve
-   dependent options.
-2. Confirm it actually works, ideally on real hardware — a config
-   change can compile clean and still be functionally wrong.
-3. Capture it into `arch/arm/configs/ark1668_defconfig` immediately.
-   For small changes, add the specific `CONFIG_X=y`/`=m` line near
-   related existing entries, with a comment explaining why (see the
-   RTC/WiFi/MUSB blocks in that file for the expected format). Don't
-   run `make savedefconfig` over the whole file — it reorders
-   everything and drops hand-written comments.
-4. Validate the merge captured everything:
-   ```bash
-   cp .config /tmp/known_good_config.txt
-   make ARCH=arm ark1668_defconfig
-   diff /tmp/known_good_config.txt .config
-   ```
-   Should show only `CONFIG_LOCALVERSION`/timestamp/`CONFIG_GCC_VERSION`
-   metadata differences — any real config line in the diff means the
-   defconfig edit is incomplete.
-5. Before force-reapplying defconfig on a `.config` you haven't
-   personally just edited, back it up first (`cp .config
-   /tmp/config_backup.txt`) in case it's carrying undocumented local
-   changes.
+See [`kernel/README.md`](kernel/README.md): what works, how to change a setting or a driver, how to move to a newer
+release, and where the code comes from.
 
 ## U-Boot
 
@@ -289,7 +197,7 @@ firmware (`run nandboot`). After three unconfirmed starts in a row, `bootcheck` 
 
 This repo builds one rootfs: a modern, dynamically-linked,
 general-purpose Buildroot rootfs for the device, booting on top of the
-shared kernel/U-Boot output above (`zImage.w_dtb`, `compiled_modules/`).
+kernel and U-Boot above.
 `custom_ui`/`androidauto-sidecar` are its current primary workload,
 not its defining scope — nothing about the rootfs precludes running
 other things.

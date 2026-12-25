@@ -1,0 +1,1623 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:33 +1100
+Subject: [PATCH] serial: add the ARK1668 UARTs
+
+---
+ drivers/tty/serial/Kconfig      |  29 ++
+ drivers/tty/serial/Makefile     |   3 +
+ drivers/tty/serial/ark_hsuart.c | 658 ++++++++++++++++++++++++
+ drivers/tty/serial/ark_uart.c   | 885 ++++++++++++++++++++++++++++++++
+ 4 files changed, 1575 insertions(+)
+ create mode 100755 drivers/tty/serial/ark_hsuart.c
+ create mode 100755 drivers/tty/serial/ark_uart.c
+
+diff --git a/drivers/tty/serial/Kconfig b/drivers/tty/serial/Kconfig
+index b75c7b915..111dccc2b 100644
+--- a/drivers/tty/serial/Kconfig
++++ b/drivers/tty/serial/Kconfig
+@@ -1620,6 +1620,35 @@ config SERIAL_ESP32_ACM
+ 	  snippet may be used:
+ 	    earlycon=esp32s3acm,mmio32,0x60038000
+ 
++config SERIAL_ARKMICRO
++	bool "Arkmicro on-chip serial port support"
++	depends on ARCH_ARKMICRO
++	depends on SERIAL_8250=n
++	select SERIAL_CORE
++	help
++	  This enables the driver for the on-chip UARTs of the Arkmicro
++	  processors. They are ARM PL011s. The ports are called ttyS0 to
++	  ttyS3, so this can't be used together with the 8250 driver.
++
++config SERIAL_ARKMICRO_CONSOLE
++	bool "Support for console on Arkmicro serial port"
++	depends on SERIAL_ARKMICRO
++	select SERIAL_CORE_CONSOLE
++	select SERIAL_EARLYCON
++	help
++	  Say Y here if you wish to use an on-chip UART on a Arkmicro
++	  processor as the system console (the system
++	  console is the device which receives all kernel messages and
++	  warnings and which allows logins in single user mode).
++
++config HS_SERIAL_ARKMICRO
++	bool "Arkmicro on-chip high speed serial port support"
++	depends on ARCH_ARKMICRO
++	select SERIAL_CORE
++	help
++	  This enables the driver for the on-chip high speed UARTs of the
++	  Arkmicro processors, ttyHS0 and ttyHS1.
++
+ endmenu
+ 
+ config SERIAL_MCTRL_GPIO
+diff --git a/drivers/tty/serial/Makefile b/drivers/tty/serial/Makefile
+index a2ccbc508..3aae9df93 100644
+--- a/drivers/tty/serial/Makefile
++++ b/drivers/tty/serial/Makefile
+@@ -95,6 +95,9 @@ obj-$(CONFIG_SERIAL_VT8500)		+= vt8500_serial.o
+ obj-$(CONFIG_SERIAL_XILINX_PS_UART)	+= xilinx_uartps.o
+ obj-$(CONFIG_SERIAL_ZS)			+= zs.o
+ 
++obj-$(CONFIG_SERIAL_ARKMICRO)		+= ark_uart.o
++obj-$(CONFIG_HS_SERIAL_ARKMICRO)	+= ark_hsuart.o
++
+ # GPIOLIB helpers for modem control lines
+ obj-$(CONFIG_SERIAL_MCTRL_GPIO)	+= serial_mctrl_gpio.o
+ 
+diff --git a/drivers/tty/serial/ark_hsuart.c b/drivers/tty/serial/ark_hsuart.c
+new file mode 100755
+index 000000000..c5f12dcf9
+--- /dev/null
++++ b/drivers/tty/serial/ark_hsuart.c
+@@ -0,0 +1,658 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ *  Driver for the Arkmicro high speed UARTs, ttyHS0 and ttyHS1
++ *
++ *  The code structure is from amba-pl011.c, but the registers are laid out
++ *  like those of the i.MX UART. The ports have no DMA channels in the device
++ *  tree, so this driver only does interrupt-driven transfers.
++ *
++ *  Copyright 1999 ARM Limited
++ *  Copyright (C) 2000 Deep Blue Solutions Ltd.
++ *  Copyright (C) 2010 ST-Ericsson SA
++ */
++#include <linux/clk.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/serial.h>
++#include <linux/serial_core.h>
++#include <linux/slab.h>
++#include <linux/tty.h>
++#include <linux/tty_flip.h>
++
++/* Also the number of PORT_SIFIVE_V0, but it is only a label in user space */
++#define PORT_ARK			120
++
++#define HSUART_NR			2
++#define ARK_HSUART_MAJOR		6
++#define ARK_HSUART_MINOR		0
++#define ARK_HSUART_FIFOSIZE		32
++#define ARK_HSUART_CLOCK		24000000
++#define ARK_ISR_PASS_LIMIT		256
++
++/* Registers */
++#define HSUART_RXD			0x00
++#define HSUART_TXD			0x40
++#define HSUART_UCR1			0x80
++#define HSUART_UCR2			0x84
++#define HSUART_UCR3			0x88
++#define HSUART_UCR4			0x8C
++#define HSUART_UFCR			0x90
++#define HSUART_USR1			0x94
++#define HSUART_USR2			0x98
++#define HSUART_UBIR			0xA4
++#define HSUART_UBMR			0xA8
++#define HSUART_UTS			0xB4
++
++#define HSUART_DR_OE			BIT(13)
++#define HSUART_DR_FE			BIT(12)
++#define HSUART_DR_BE			BIT(11)
++#define HSUART_DR_PE			BIT(10)
++#define HSUART_DR_ERROR			(HSUART_DR_OE | HSUART_DR_BE | HSUART_DR_PE | HSUART_DR_FE)
++
++#define HSUART_UCR1_TRDYEN		BIT(13)
++#define HSUART_UCR1_RRDYEN		BIT(9)
++#define HSUART_UCR1_RTSDEN		BIT(5)
++#define HSUART_UCR1_UARTEN		BIT(0)
++
++#define HSUART_UCR2_IRTS		BIT(14)	/* ignore the RTS input pin */
++#define HSUART_UCR2_CTSC		BIT(13)	/* receiver controls the CTS pin */
++#define HSUART_UCR2_CTS			BIT(12)
++#define HSUART_UCR2_PREN		BIT(8)
++#define HSUART_UCR2_PROE		BIT(7)
++#define HSUART_UCR2_STPB		BIT(6)
++#define HSUART_UCR2_WS			BIT(5)
++#define HSUART_UCR2_ATEN		BIT(3)
++#define HSUART_UCR2_TXEN		BIT(2)
++#define HSUART_UCR2_RXEN		BIT(1)
++#define HSUART_UCR2_SRST		BIT(0)
++
++#define HSUART_UCR3_PARERREN		BIT(12)
++#define HSUART_UCR3_FRAERREN		BIT(11)
++
++#define HSUART_UCR4_CTSTL_SHIFT		10
++#define HSUART_UCR4_CTSTL_MASK		(0x3F << HSUART_UCR4_CTSTL_SHIFT)
++#define HSUART_UCR4_OREN		BIT(1)
++
++#define HSUART_USR1_PARITYERR		BIT(15)
++#define HSUART_USR1_RTSS		BIT(14)
++#define HSUART_USR1_TRDY		BIT(13)
++#define HSUART_USR1_RTSD		BIT(12)
++#define HSUART_USR1_FRAMERR		BIT(10)
++#define HSUART_USR1_RRDY		BIT(9)
++#define HSUART_USR1_AGTIM		BIT(8)
++
++#define HSUART_USR2_ORE			BIT(1)
++
++#define HSUART_UTS_RXFE			BIT(5)
++#define HSUART_UTS_TXFE			BIT(6)
++
++/* The interrupt sources, which are spread over several registers */
++#define HSUART_INT_RXD			BIT(0)
++#define HSUART_INT_RXTIMEOUT		BIT(1)
++#define HSUART_INT_TXD			BIT(2)
++#define HSUART_INT_ERR_PARITY		BIT(3)
++#define HSUART_INT_ERR_FRAME		BIT(4)
++#define HSUART_INT_ERR_OVERRUN		BIT(5)
++#define HSUART_INT_RTSD			BIT(6)
++
++#define HSUART_INT_ERR	(HSUART_INT_ERR_PARITY | HSUART_INT_ERR_FRAME | HSUART_INT_ERR_OVERRUN)
++#define HSUART_INT_RX	(HSUART_INT_RXD | HSUART_INT_RXTIMEOUT | HSUART_INT_ERR)
++
++struct ark_hsuart_port {
++	struct uart_port	port;
++	struct clk		*clk;
++	unsigned int		sigs;
++};
++
++static struct ark_hsuart_port *ark_hsuart_ports[HSUART_NR];
++
++static inline struct ark_hsuart_port *to_hsuart_port(struct uart_port *port)
++{
++	return container_of(port, struct ark_hsuart_port, port);
++}
++
++static void ark_hsuart_clear_bits(struct uart_port *port, unsigned int reg, u32 bits)
++{
++	writew(readl(port->membase + reg) & ~bits, port->membase + reg);
++}
++
++static void ark_hsuart_set_bits(struct uart_port *port, unsigned int reg, u32 bits)
++{
++	writew(readl(port->membase + reg) | bits, port->membase + reg);
++}
++
++static void ark_hsuart_disable_interrupt(struct uart_port *port, u32 intr)
++{
++	if (intr & HSUART_INT_RXD)
++		ark_hsuart_clear_bits(port, HSUART_UCR1, HSUART_UCR1_RRDYEN);
++	if (intr & HSUART_INT_RXTIMEOUT)
++		ark_hsuart_clear_bits(port, HSUART_UCR2, HSUART_UCR2_ATEN);
++	if (intr & HSUART_INT_TXD)
++		ark_hsuart_clear_bits(port, HSUART_UCR1, HSUART_UCR1_TRDYEN);
++	if (intr & HSUART_INT_ERR_PARITY)
++		ark_hsuart_clear_bits(port, HSUART_UCR3, HSUART_UCR3_PARERREN);
++	if (intr & HSUART_INT_ERR_FRAME)
++		ark_hsuart_clear_bits(port, HSUART_UCR3, HSUART_UCR3_FRAERREN);
++	if (intr & HSUART_INT_ERR_OVERRUN)
++		ark_hsuart_clear_bits(port, HSUART_UCR4, HSUART_UCR4_OREN);
++	if (intr & HSUART_INT_RTSD)
++		ark_hsuart_clear_bits(port, HSUART_UCR1, HSUART_UCR1_RTSDEN);
++}
++
++static void ark_hsuart_enable_interrupt(struct uart_port *port, u32 intr)
++{
++	if (intr & HSUART_INT_RXD)
++		ark_hsuart_set_bits(port, HSUART_UCR1, HSUART_UCR1_RRDYEN);
++	if (intr & HSUART_INT_RXTIMEOUT)
++		ark_hsuart_set_bits(port, HSUART_UCR2, HSUART_UCR2_ATEN);
++	if (intr & HSUART_INT_TXD)
++		ark_hsuart_set_bits(port, HSUART_UCR1, HSUART_UCR1_TRDYEN);
++	if (intr & HSUART_INT_ERR_PARITY)
++		ark_hsuart_set_bits(port, HSUART_UCR3, HSUART_UCR3_PARERREN);
++	if (intr & HSUART_INT_ERR_FRAME)
++		ark_hsuart_set_bits(port, HSUART_UCR3, HSUART_UCR3_FRAERREN);
++	if (intr & HSUART_INT_ERR_OVERRUN)
++		ark_hsuart_set_bits(port, HSUART_UCR4, HSUART_UCR4_OREN);
++	if (intr & HSUART_INT_RTSD)
++		ark_hsuart_set_bits(port, HSUART_UCR1, HSUART_UCR1_RTSDEN);
++}
++
++/*
++ * The status bits are write-1-to-clear. "RX data available" has to be cleared
++ * too: reading the FIFO doesn't, and leaving it set blocked long Bluetooth
++ * transfers.
++ */
++static void ark_hsuart_clear_interrupt(struct uart_port *port, u32 intr)
++{
++	if (intr & HSUART_INT_RXD)
++		ark_hsuart_set_bits(port, HSUART_USR1, HSUART_USR1_RRDY);
++	if (intr & HSUART_INT_RXTIMEOUT)
++		ark_hsuart_set_bits(port, HSUART_USR1, HSUART_USR1_AGTIM);
++	if (intr & HSUART_INT_ERR_PARITY)
++		ark_hsuart_set_bits(port, HSUART_USR1, HSUART_USR1_PARITYERR);
++	if (intr & HSUART_INT_ERR_FRAME)
++		ark_hsuart_set_bits(port, HSUART_USR1, HSUART_USR1_FRAMERR);
++	if (intr & HSUART_INT_ERR_OVERRUN)
++		ark_hsuart_set_bits(port, HSUART_USR2, HSUART_USR2_ORE);
++	if (intr & HSUART_INT_RTSD)
++		ark_hsuart_set_bits(port, HSUART_USR1, HSUART_USR1_RTSD);
++}
++
++static u32 ark_hsuart_get_interrupt_status(struct uart_port *port)
++{
++	u32 status = 0;
++
++	if (readl(port->membase + HSUART_USR1) & HSUART_USR1_RRDY)
++		status |= HSUART_INT_RXD;
++	if (readl(port->membase + HSUART_USR1) & HSUART_USR1_AGTIM)
++		status |= HSUART_INT_RXTIMEOUT;
++	if ((readl(port->membase + HSUART_USR1) & HSUART_USR1_TRDY) &&
++	    (readl(port->membase + HSUART_UCR1) & HSUART_UCR1_TRDYEN))
++		status |= HSUART_INT_TXD;
++	if (readl(port->membase + HSUART_USR1) & HSUART_USR1_PARITYERR)
++		status |= HSUART_INT_ERR_PARITY;
++	if (readl(port->membase + HSUART_USR1) & HSUART_USR1_FRAMERR)
++		status |= HSUART_INT_ERR_FRAME;
++	if (readl(port->membase + HSUART_USR2) & HSUART_USR2_ORE)
++		status |= HSUART_INT_ERR_OVERRUN;
++	if (readl(port->membase + HSUART_USR1) & HSUART_USR1_RTSD)
++		status |= HSUART_INT_RTSD;
++
++	return status;
++}
++
++static void ark_hsuart_stop_tx(struct uart_port *port)
++{
++	ark_hsuart_disable_interrupt(port, HSUART_INT_TXD);
++}
++
++static void ark_hsuart_start_tx(struct uart_port *port)
++{
++	ark_hsuart_enable_interrupt(port, HSUART_INT_TXD);
++}
++
++static void ark_hsuart_stop_rx(struct uart_port *port)
++{
++	ark_hsuart_disable_interrupt(port, HSUART_INT_RX);
++}
++
++/*
++ * Reads up to 256 characters from the FIFO or until it's empty and
++ * inserts them into the TTY layer.
++ */
++static void ark_hsuart_rx_chars(struct uart_port *port)
++{
++	unsigned int max_count = 256;
++	u16 ch;
++	u8 flag;
++
++	while (max_count--) {
++		if (readw(port->membase + HSUART_UTS) & HSUART_UTS_RXFE)
++			break;
++
++		/* Take chars from the FIFO and update status */
++		ch = readw(port->membase + HSUART_RXD);
++		flag = TTY_NORMAL;
++		port->icount.rx++;
++
++		if (unlikely(ch & HSUART_DR_ERROR)) {
++			if (ch & HSUART_DR_BE) {
++				ch &= ~(HSUART_DR_FE | HSUART_DR_PE);
++				port->icount.brk++;
++				if (uart_handle_break(port))
++					continue;
++			} else if (ch & HSUART_DR_PE) {
++				port->icount.parity++;
++			} else if (ch & HSUART_DR_FE) {
++				port->icount.frame++;
++			}
++			if (ch & HSUART_DR_OE)
++				port->icount.overrun++;
++
++			ch &= port->read_status_mask;
++
++			if (ch & HSUART_DR_BE)
++				flag = TTY_BREAK;
++			else if (ch & HSUART_DR_PE)
++				flag = TTY_PARITY;
++			else if (ch & HSUART_DR_FE)
++				flag = TTY_FRAME;
++		}
++
++		uart_insert_char(port, ch, HSUART_DR_OE, ch, flag);
++	}
++
++	uart_port_unlock(port);
++	tty_flip_buffer_push(&port->state->port);
++	uart_port_lock(port);
++}
++
++static void ark_hsuart_tx_chars(struct uart_port *port)
++{
++	struct tty_port *tport = &port->state->port;
++	int count = ARK_HSUART_FIFOSIZE >> 1;
++	unsigned char ch;
++
++	if (port->x_char) {
++		writew(port->x_char, port->membase + HSUART_TXD);
++		port->icount.tx++;
++		port->x_char = 0;
++		return;
++	}
++
++	if (kfifo_is_empty(&tport->xmit_fifo) || uart_tx_stopped(port)) {
++		ark_hsuart_stop_tx(port);
++		return;
++	}
++
++	while (count-- > 0 && uart_fifo_get(port, &ch))
++		writew(ch, port->membase + HSUART_TXD);
++
++	if (kfifo_len(&tport->xmit_fifo) < WAKEUP_CHARS)
++		uart_write_wakeup(port);
++
++	if (kfifo_is_empty(&tport->xmit_fifo))
++		ark_hsuart_stop_tx(port);
++}
++
++static irqreturn_t ark_hsuart_int(int irq, void *dev_id)
++{
++	struct uart_port *port = dev_id;
++	unsigned int status, pass_counter = ARK_ISR_PASS_LIMIT;
++	unsigned long flags;
++	int handled = 0;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	status = ark_hsuart_get_interrupt_status(port);
++	if (status) {
++		do {
++			ark_hsuart_clear_interrupt(port, status);
++
++			if (status & (HSUART_INT_RXD | HSUART_INT_RXTIMEOUT))
++				ark_hsuart_rx_chars(port);
++			if (status & HSUART_INT_TXD)
++				ark_hsuart_tx_chars(port);
++			if (status & HSUART_INT_RTSD)
++				uart_handle_cts_change(port,
++						       readw(port->membase + HSUART_USR1) &
++						       HSUART_USR1_RTSS);
++
++			if (pass_counter-- == 0)
++				break;
++
++			status = ark_hsuart_get_interrupt_status(port);
++		} while (status != 0);
++		handled = 1;
++	}
++
++	uart_port_unlock_irqrestore(port, flags);
++
++	return IRQ_RETVAL(handled);
++}
++
++static unsigned int ark_hsuart_tx_empty(struct uart_port *port)
++{
++	return readw(port->membase + HSUART_UTS) & HSUART_UTS_TXFE ? TIOCSER_TEMT : 0;
++}
++
++static unsigned int ark_hsuart_get_mctrl(struct uart_port *port)
++{
++	unsigned int sigs;
++
++	sigs = readw(port->membase + HSUART_USR1) & HSUART_USR1_RTSS ? TIOCM_CTS : 0;
++	sigs |= to_hsuart_port(port)->sigs & TIOCM_RTS;
++
++	return sigs;
++}
++
++static void ark_hsuart_set_mctrl(struct uart_port *port, unsigned int sigs)
++{
++	unsigned int ucr2, ucr4;
++
++	to_hsuart_port(port)->sigs = sigs;
++
++	ucr2 = readw(port->membase + HSUART_UCR2);
++	if (sigs & TIOCM_RTS) {
++		ucr2 |= HSUART_UCR2_CTSC;
++		writew(ucr2, port->membase + HSUART_UCR2);
++
++		ucr4 = readw(port->membase + HSUART_UCR4);
++		ucr4 &= ~HSUART_UCR4_CTSTL_MASK;
++		ucr4 |= (ARK_HSUART_FIFOSIZE * 3 / 4) << HSUART_UCR4_CTSTL_SHIFT;
++		writew(ucr4, port->membase + HSUART_UCR4);
++	} else {
++		ucr2 &= ~HSUART_UCR2_CTSC;
++		writew(ucr2, port->membase + HSUART_UCR2);
++	}
++}
++
++static int ark_hsuart_startup(struct uart_port *port)
++{
++	struct ark_hsuart_port *uap = to_hsuart_port(port);
++	int retval;
++
++	/* The stock firmware uses this number too, instead of asking the clock */
++	port->uartclk = ARK_HSUART_CLOCK;
++
++	retval = clk_prepare_enable(uap->clk);
++	if (retval)
++		return retval;
++
++	/* Clear pending error and receive interrupts */
++	ark_hsuart_clear_interrupt(port, HSUART_INT_RX);
++
++	retval = request_irq(port->irq, ark_hsuart_int, 0,
++			     port->line ? "ark_hsuart1" : "ark_hsuart0", port);
++	if (retval) {
++		clk_disable_unprepare(uap->clk);
++		return retval;
++	}
++
++	writew(((ARK_HSUART_FIFOSIZE >> 1) << 10) | (ARK_HSUART_FIFOSIZE >> 1) | (5 << 7),
++	       port->membase + HSUART_UFCR);
++
++	writew(HSUART_UCR2_IRTS | HSUART_UCR2_CTS | HSUART_UCR2_TXEN |
++	       HSUART_UCR2_RXEN | HSUART_UCR2_SRST, port->membase + HSUART_UCR2);
++
++	writew(0xF, port->membase + HSUART_UBIR);
++	writew(HSUART_UCR1_UARTEN, port->membase + HSUART_UCR1);
++
++	/* Finally, enable interrupts */
++	uart_port_lock_irq(port);
++	ark_hsuart_enable_interrupt(port, HSUART_INT_RX);
++	uart_port_unlock_irq(port);
++
++	return 0;
++}
++
++static void ark_hsuart_shutdown(struct uart_port *port)
++{
++	struct ark_hsuart_port *uap = to_hsuart_port(port);
++
++	uart_port_lock_irq(port);
++	ark_hsuart_disable_interrupt(port, HSUART_INT_RX | HSUART_INT_TXD);
++	uart_port_unlock_irq(port);
++
++	free_irq(port->irq, port);
++
++	/* Disable the port, but leave RTS as it is */
++	writew(readw(port->membase + HSUART_UCR1) & ~HSUART_UCR1_UARTEN,
++	       port->membase + HSUART_UCR1);
++
++	clk_disable_unprepare(uap->clk);
++}
++
++static void ark_hsuart_set_termios(struct uart_port *port,
++				   struct ktermios *termios,
++				   const struct ktermios *old)
++{
++	unsigned int ucr2;
++	unsigned long flags;
++	unsigned int baud;
++
++	/*
++	 * Ask the core to calculate the divisor for us.
++	 */
++	baud = uart_get_baud_rate(port, termios, old, 0, port->uartclk / 16);
++
++	/*
++	 * The interrupt handler changes UCR1 and UCR2 too, so the lock is taken
++	 * before the first access.
++	 */
++	uart_port_lock_irqsave(port, &flags);
++
++	writew(readw(port->membase + HSUART_UCR1) & ~HSUART_UCR1_UARTEN,
++	       port->membase + HSUART_UCR1);
++
++	ucr2 = readw(port->membase + HSUART_UCR2);
++	ucr2 &= ~(HSUART_UCR2_PREN | HSUART_UCR2_PROE | HSUART_UCR2_STPB |
++		  HSUART_UCR2_WS);
++
++	if ((termios->c_cflag & CSIZE) == CS8)
++		ucr2 |= HSUART_UCR2_WS;
++	if (termios->c_cflag & CSTOPB)
++		ucr2 |= HSUART_UCR2_STPB;
++	if (termios->c_cflag & PARENB) {
++		ucr2 |= HSUART_UCR2_PREN;
++		if (termios->c_cflag & PARODD)
++			ucr2 |= HSUART_UCR2_PROE;
++	}
++	if (termios->c_cflag & CRTSCTS) {
++		ucr2 &= ~HSUART_UCR2_IRTS;
++		ark_hsuart_enable_interrupt(port, HSUART_INT_RTSD);
++	} else {
++		ucr2 |= HSUART_UCR2_IRTS;
++		ark_hsuart_disable_interrupt(port, HSUART_INT_RTSD);
++	}
++
++	writew(ucr2, port->membase + HSUART_UCR2);
++
++	/*
++	 * Update the per-port timeout.
++	 */
++	uart_update_timeout(port, termios->c_cflag, baud);
++
++	port->read_status_mask = HSUART_DR_OE | 255;
++	if (termios->c_iflag & INPCK)
++		port->read_status_mask |= HSUART_DR_FE | HSUART_DR_PE;
++	if (termios->c_iflag & (BRKINT | PARMRK))
++		port->read_status_mask |= HSUART_DR_BE;
++
++	/*
++	 * Characters to ignore. Clearing CREAD has no effect on this port.
++	 */
++	port->ignore_status_mask = 0;
++	if (termios->c_iflag & IGNPAR)
++		port->ignore_status_mask |= HSUART_DR_FE | HSUART_DR_PE;
++	if (termios->c_iflag & IGNBRK) {
++		port->ignore_status_mask |= HSUART_DR_BE;
++		/*
++		 * If we're ignoring parity and break indicators,
++		 * ignore overruns too (for real raw support).
++		 */
++		if (termios->c_iflag & IGNPAR)
++			port->ignore_status_mask |= HSUART_DR_OE;
++	}
++
++	/* Set baud rate */
++	writew(0xF, port->membase + HSUART_UBIR);
++	writew(port->uartclk / baud - 1, port->membase + HSUART_UBMR);
++
++	writew(readw(port->membase + HSUART_UCR1) | HSUART_UCR1_UARTEN,
++	       port->membase + HSUART_UCR1);
++
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static const char *ark_hsuart_type(struct uart_port *port)
++{
++	return port->type == PORT_ARK ? "ARK HS UART" : NULL;
++}
++
++static void ark_hsuart_config_port(struct uart_port *port, int flags)
++{
++	if (flags & UART_CONFIG_TYPE)
++		port->type = PORT_ARK;
++}
++
++/*
++ * verify the new serial_struct (for TIOCSSERIAL).
++ */
++static int ark_hsuart_verify_port(struct uart_port *port, struct serial_struct *ser)
++{
++	if (ser->type != PORT_UNKNOWN && ser->type != PORT_ARK)
++		return -EINVAL;
++	if (ser->irq < 0 || ser->irq >= irq_get_nr_irqs())
++		return -EINVAL;
++	if (ser->baud_base < 9600)
++		return -EINVAL;
++	return 0;
++}
++
++static const struct uart_ops ark_hsuart_pops = {
++	.tx_empty	= ark_hsuart_tx_empty,
++	.set_mctrl	= ark_hsuart_set_mctrl,
++	.get_mctrl	= ark_hsuart_get_mctrl,
++	.stop_tx	= ark_hsuart_stop_tx,
++	.start_tx	= ark_hsuart_start_tx,
++	.stop_rx	= ark_hsuart_stop_rx,
++	.startup	= ark_hsuart_startup,
++	.shutdown	= ark_hsuart_shutdown,
++	.set_termios	= ark_hsuart_set_termios,
++	.type		= ark_hsuart_type,
++	.config_port	= ark_hsuart_config_port,
++	.verify_port	= ark_hsuart_verify_port,
++};
++
++static struct uart_driver ark_hsuart_reg = {
++	.owner			= THIS_MODULE,
++	.driver_name		= "ttyHS",
++	.dev_name		= "ttyHS",
++	.major			= ARK_HSUART_MAJOR,
++	.minor			= ARK_HSUART_MINOR,
++	.nr			= HSUART_NR,
++};
++
++static int ark_hsuart_probe(struct platform_device *pdev)
++{
++	struct ark_hsuart_port *uap;
++	struct uart_port *port;
++	struct resource *res;
++	int line, ret;
++
++	line = of_alias_get_id(pdev->dev.of_node, "hsserial");
++	if (line < 0 || line >= HSUART_NR || ark_hsuart_ports[line])
++		return dev_err_probe(&pdev->dev, -EINVAL, "no usable hsserial alias\n");
++
++	uap = devm_kzalloc(&pdev->dev, sizeof(*uap), GFP_KERNEL);
++	if (!uap)
++		return -ENOMEM;
++	port = &uap->port;
++
++	port->membase = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(port->membase))
++		return PTR_ERR(port->membase);
++
++	ret = platform_get_irq(pdev, 0);
++	if (ret < 0)
++		return ret;
++	port->irq = ret;
++
++	uap->clk = devm_clk_get(&pdev->dev, NULL);
++	if (IS_ERR(uap->clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(uap->clk), "failed to get clock\n");
++
++	port->dev = &pdev->dev;
++	port->line = line;
++	port->mapbase = res->start;
++	port->iotype = UPIO_MEM;
++	port->fifosize = ARK_HSUART_FIFOSIZE;
++	port->ops = &ark_hsuart_pops;
++	port->flags = UPF_BOOT_AUTOCONF;
++
++	/* Ensure interrupts from this UART are masked and cleared */
++	ark_hsuart_disable_interrupt(port, HSUART_INT_RX | HSUART_INT_TXD);
++	ark_hsuart_clear_interrupt(port, HSUART_INT_RX);
++
++	ark_hsuart_ports[line] = uap;
++	platform_set_drvdata(pdev, uap);
++
++	ret = uart_add_one_port(&ark_hsuart_reg, port);
++	if (ret)
++		ark_hsuart_ports[line] = NULL;
++
++	return ret;
++}
++
++static int ark_hsuart_suspend(struct device *dev)
++{
++	struct ark_hsuart_port *uap = dev_get_drvdata(dev);
++
++	return uart_suspend_port(&ark_hsuart_reg, &uap->port);
++}
++
++static int ark_hsuart_resume(struct device *dev)
++{
++	struct ark_hsuart_port *uap = dev_get_drvdata(dev);
++
++	return uart_resume_port(&ark_hsuart_reg, &uap->port);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ark_hsuart_pm_ops, ark_hsuart_suspend,
++				ark_hsuart_resume);
++
++static const struct of_device_id ark_hsuart_dt_ids[] = {
++	{ .compatible = "arkmicro,ark-hsuart", },
++	{ /* sentinel */ }
++};
++
++static struct platform_driver ark_hsuart_driver = {
++	.probe		= ark_hsuart_probe,
++	.driver		= {
++		.name	= "ark-hsuart",
++		.of_match_table = ark_hsuart_dt_ids,
++		.pm	= pm_sleep_ptr(&ark_hsuart_pm_ops),
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init ark_hsuart_init(void)
++{
++	int ret;
++
++	ret = uart_register_driver(&ark_hsuart_reg);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&ark_hsuart_driver);
++	if (ret)
++		uart_unregister_driver(&ark_hsuart_reg);
++
++	return ret;
++}
++arch_initcall(ark_hsuart_init);
+diff --git a/drivers/tty/serial/ark_uart.c b/drivers/tty/serial/ark_uart.c
+new file mode 100755
+index 000000000..a255f0915
+--- /dev/null
++++ b/drivers/tty/serial/ark_uart.c
+@@ -0,0 +1,885 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ *  Driver for the Arkmicro on-chip UARTs, ttyS0 to ttyS3
++ *
++ *  They are ARM PL011s, and this is amba-pl011.c without DMA, RS485 and the
++ *  other vendors' variants. It is a separate driver because the device tree
++ *  has no "arm,primecell" clocks and IDs, and because the boot loader and the
++ *  programs on the box know the ports as ttyS, not ttyAMA.
++ *
++ *  Copyright 1999 ARM Limited
++ *  Copyright (C) 2000 Deep Blue Solutions Ltd.
++ *  Copyright (C) 2010 ST-Ericsson SA
++ */
++
++#include <linux/amba/serial.h>
++#include <linux/clk.h>
++#include <linux/console.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/pinctrl/consumer.h>
++#include <linux/platform_device.h>
++#include <linux/pm.h>
++#include <linux/serial.h>
++#include <linux/serial_core.h>
++#include <linux/slab.h>
++#include <linux/tty.h>
++#include <linux/tty_flip.h>
++
++#define UART_NR			4
++#define ARK_UART_FIFOSIZE	16
++
++#define SERIAL_ARK_MAJOR	4
++#define SERIAL_ARK_MINOR	64
++
++#define AMBA_ISR_PASS_LIMIT	256
++
++#define UART_DR_ERROR		(UART011_DR_OE | UART011_DR_BE | UART011_DR_PE | UART011_DR_FE)
++#define UART_DUMMY_DR_RX	BIT(16)
++
++struct ark_uart_port {
++	struct uart_port	port;
++	struct clk		*clk;
++	unsigned int		im;		/* interrupt mask */
++	unsigned int		old_status;
++};
++
++static struct ark_uart_port *ark_ports[UART_NR];
++
++static inline struct ark_uart_port *to_ark_port(struct uart_port *port)
++{
++	return container_of(port, struct ark_uart_port, port);
++}
++
++static unsigned int ark_uart_read(const struct ark_uart_port *uap,
++				  unsigned int reg)
++{
++	return readw_relaxed(uap->port.membase + reg);
++}
++
++static void ark_uart_write(unsigned int val, const struct ark_uart_port *uap,
++			   unsigned int reg)
++{
++	writew_relaxed(val, uap->port.membase + reg);
++}
++
++/*
++ * Reads up to 256 characters from the FIFO or until it's empty and
++ * inserts them into the TTY layer.
++ */
++static void ark_uart_fifo_to_tty(struct ark_uart_port *uap)
++{
++	unsigned int ch, count;
++	u8 flag;
++
++	for (count = 0; count != 256; count++) {
++		if (ark_uart_read(uap, UART01x_FR) & UART01x_FR_RXFE)
++			break;
++
++		/* Take chars from the FIFO and update status */
++		ch = ark_uart_read(uap, UART01x_DR) | UART_DUMMY_DR_RX;
++		flag = TTY_NORMAL;
++		uap->port.icount.rx++;
++
++		if (unlikely(ch & UART_DR_ERROR)) {
++			if (ch & UART011_DR_BE) {
++				ch &= ~(UART011_DR_FE | UART011_DR_PE);
++				uap->port.icount.brk++;
++				if (uart_handle_break(&uap->port))
++					continue;
++			} else if (ch & UART011_DR_PE) {
++				uap->port.icount.parity++;
++			} else if (ch & UART011_DR_FE) {
++				uap->port.icount.frame++;
++			}
++			if (ch & UART011_DR_OE)
++				uap->port.icount.overrun++;
++
++			ch &= uap->port.read_status_mask;
++
++			if (ch & UART011_DR_BE)
++				flag = TTY_BREAK;
++			else if (ch & UART011_DR_PE)
++				flag = TTY_PARITY;
++			else if (ch & UART011_DR_FE)
++				flag = TTY_FRAME;
++		}
++
++		if (!uart_prepare_sysrq_char(&uap->port, ch & 255))
++			uart_insert_char(&uap->port, ch, UART011_DR_OE, ch, flag);
++	}
++}
++
++static void ark_uart_stop_tx(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++
++	uap->im &= ~UART011_TXIM;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++}
++
++static bool ark_uart_tx_char(struct ark_uart_port *uap, unsigned char c,
++			     bool from_irq)
++{
++	if (unlikely(!from_irq) &&
++	    ark_uart_read(uap, UART01x_FR) & UART01x_FR_TXFF)
++		return false; /* unable to transmit character */
++
++	ark_uart_write(c, uap, UART01x_DR);
++	uap->port.icount.tx++;
++
++	return true;
++}
++
++/* Returns true if tx interrupts have to be (kept) enabled  */
++static bool ark_uart_tx_chars(struct ark_uart_port *uap, bool from_irq)
++{
++	struct tty_port *tport = &uap->port.state->port;
++	int count = ARK_UART_FIFOSIZE >> 1;
++
++	if (uap->port.x_char) {
++		if (!ark_uart_tx_char(uap, uap->port.x_char, from_irq))
++			return true;
++		uap->port.x_char = 0;
++		--count;
++	}
++	if (kfifo_is_empty(&tport->xmit_fifo) || uart_tx_stopped(&uap->port)) {
++		ark_uart_stop_tx(&uap->port);
++		return false;
++	}
++
++	while (1) {
++		unsigned char c;
++
++		if (likely(from_irq) && count-- == 0)
++			break;
++
++		if (!kfifo_peek(&tport->xmit_fifo, &c))
++			break;
++
++		if (!ark_uart_tx_char(uap, c, from_irq))
++			break;
++
++		kfifo_skip(&tport->xmit_fifo);
++	}
++
++	if (kfifo_len(&tport->xmit_fifo) < WAKEUP_CHARS)
++		uart_write_wakeup(&uap->port);
++
++	if (kfifo_is_empty(&tport->xmit_fifo)) {
++		ark_uart_stop_tx(&uap->port);
++		return false;
++	}
++	return true;
++}
++
++static void ark_uart_start_tx(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++
++	if (ark_uart_tx_chars(uap, false)) {
++		uap->im |= UART011_TXIM;
++		ark_uart_write(uap->im, uap, UART011_IMSC);
++	}
++}
++
++static void ark_uart_stop_rx(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++
++	uap->im &= ~(UART011_RXIM | UART011_RTIM | UART011_FEIM |
++		     UART011_PEIM | UART011_BEIM | UART011_OEIM);
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++}
++
++static void ark_uart_throttle(struct uart_port *port)
++{
++	unsigned long flags;
++
++	uart_port_lock_irqsave(port, &flags);
++	ark_uart_stop_rx(port);
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static void ark_uart_unthrottle(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned long flags;
++
++	uart_port_lock_irqsave(port, &flags);
++	uap->im |= UART011_RTIM | UART011_RXIM;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static void ark_uart_enable_ms(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++
++	uap->im |= UART011_RIMIM | UART011_CTSMIM | UART011_DCDMIM | UART011_DSRMIM;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++}
++
++static void ark_uart_modem_status(struct ark_uart_port *uap)
++{
++	unsigned int status, delta;
++
++	status = ark_uart_read(uap, UART01x_FR) & UART01x_FR_MODEM_ANY;
++
++	delta = status ^ uap->old_status;
++	uap->old_status = status;
++
++	if (!delta)
++		return;
++
++	if (delta & UART01x_FR_DCD)
++		uart_handle_dcd_change(&uap->port, status & UART01x_FR_DCD);
++
++	if (delta & UART01x_FR_DSR)
++		uap->port.icount.dsr++;
++
++	if (delta & UART01x_FR_CTS)
++		uart_handle_cts_change(&uap->port, status & UART01x_FR_CTS);
++
++	wake_up_interruptible(&uap->port.state->port.delta_msr_wait);
++}
++
++static irqreturn_t ark_uart_int(int irq, void *dev_id)
++{
++	struct ark_uart_port *uap = dev_id;
++	unsigned int status, pass_counter = AMBA_ISR_PASS_LIMIT;
++	int handled = 0;
++
++	uart_port_lock(&uap->port);
++	status = ark_uart_read(uap, UART011_RIS) & uap->im;
++	if (status) {
++		do {
++			ark_uart_write(status & ~(UART011_TXIS | UART011_RTIS | UART011_RXIS),
++				       uap, UART011_ICR);
++
++			if (status & (UART011_RTIS | UART011_RXIS)) {
++				ark_uart_fifo_to_tty(uap);
++				uart_port_unlock(&uap->port);
++				tty_flip_buffer_push(&uap->port.state->port);
++				uart_port_lock(&uap->port);
++			}
++			if (status & (UART011_DSRMIS | UART011_DCDMIS |
++				      UART011_CTSMIS | UART011_RIMIS))
++				ark_uart_modem_status(uap);
++			if (status & UART011_TXIS)
++				ark_uart_tx_chars(uap, true);
++
++			if (pass_counter-- == 0)
++				break;
++
++			status = ark_uart_read(uap, UART011_RIS) & uap->im;
++		} while (status != 0);
++		handled = 1;
++	}
++
++	uart_unlock_and_check_sysrq(&uap->port);
++
++	return IRQ_RETVAL(handled);
++}
++
++static unsigned int ark_uart_tx_empty(struct uart_port *port)
++{
++	unsigned int status = ark_uart_read(to_ark_port(port), UART01x_FR);
++
++	return status & (UART01x_FR_BUSY | UART01x_FR_TXFF) ? 0 : TIOCSER_TEMT;
++}
++
++static unsigned int ark_uart_get_mctrl(struct uart_port *port)
++{
++	unsigned int status = ark_uart_read(to_ark_port(port), UART01x_FR);
++	unsigned int result = 0;
++
++	if (status & UART01x_FR_DCD)
++		result |= TIOCM_CAR;
++	if (status & UART01x_FR_DSR)
++		result |= TIOCM_DSR;
++	if (status & UART01x_FR_CTS)
++		result |= TIOCM_CTS;
++	if (status & UART011_FR_RI)
++		result |= TIOCM_RNG;
++
++	return result;
++}
++
++static void ark_uart_assign_bit(bool cond, unsigned int *ptr, unsigned int mask)
++{
++	if (cond)
++		*ptr |= mask;
++	else
++		*ptr &= ~mask;
++}
++
++static void ark_uart_set_mctrl(struct uart_port *port, unsigned int mctrl)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned int cr;
++
++	cr = ark_uart_read(uap, UART011_CR);
++
++	ark_uart_assign_bit(mctrl & TIOCM_RTS, &cr, UART011_CR_RTS);
++	ark_uart_assign_bit(mctrl & TIOCM_DTR, &cr, UART011_CR_DTR);
++	ark_uart_assign_bit(mctrl & TIOCM_OUT1, &cr, UART011_CR_OUT1);
++	ark_uart_assign_bit(mctrl & TIOCM_OUT2, &cr, UART011_CR_OUT2);
++	ark_uart_assign_bit(mctrl & TIOCM_LOOP, &cr, UART011_CR_LBE);
++
++	/* We need to disable auto-RTS if we want to turn RTS off */
++	if (port->status & UPSTAT_AUTORTS)
++		ark_uart_assign_bit(mctrl & TIOCM_RTS, &cr, UART011_CR_RTSEN);
++
++	ark_uart_write(cr, uap, UART011_CR);
++}
++
++static void ark_uart_break_ctl(struct uart_port *port, int break_state)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned long flags;
++	unsigned int lcr_h;
++
++	uart_port_lock_irqsave(port, &flags);
++	lcr_h = ark_uart_read(uap, UART011_LCRH);
++	if (break_state == -1)
++		lcr_h |= UART01x_LCRH_BRK;
++	else
++		lcr_h &= ~UART01x_LCRH_BRK;
++	ark_uart_write(lcr_h, uap, UART011_LCRH);
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static int ark_uart_startup(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned int cr, i;
++	int retval;
++
++	/* Optionally enable pins to be muxed in and configured */
++	pinctrl_pm_select_default_state(port->dev);
++
++	retval = clk_prepare_enable(uap->clk);
++	if (retval)
++		return retval;
++
++	port->uartclk = clk_get_rate(uap->clk);
++
++	/* Clear pending error and receive interrupts */
++	ark_uart_write(UART011_OEIS | UART011_BEIS | UART011_PEIS |
++		       UART011_FEIS | UART011_RTIS | UART011_RXIS,
++		       uap, UART011_ICR);
++
++	/* No interrupts until the port is set up */
++	uap->im = 0;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++
++	retval = request_irq(port->irq, ark_uart_int, IRQF_SHARED,
++			     port->name ?: "ark-uart", uap);
++	if (retval) {
++		clk_disable_unprepare(uap->clk);
++		return retval;
++	}
++
++	ark_uart_write(UART011_IFLS_RX4_8 | UART011_IFLS_TX4_8, uap, UART011_IFLS);
++
++	uart_port_lock_irq(port);
++
++	/* restore RTS and DTR */
++	cr = ark_uart_read(uap, UART011_CR);
++	cr &= UART011_CR_RTS | UART011_CR_DTR;
++	cr |= UART01x_CR_UARTEN | UART011_CR_RXE | UART011_CR_TXE;
++	ark_uart_write(cr, uap, UART011_CR);
++
++	/* initialise the old status of the modem signals */
++	uap->old_status = ark_uart_read(uap, UART01x_FR) & UART01x_FR_MODEM_ANY;
++
++	/* Clear out any spuriously appearing RX interrupts */
++	ark_uart_write(UART011_RTIS | UART011_RXIS, uap, UART011_ICR);
++
++	/*
++	 * RXIS is asserted only when the RX FIFO transitions from below
++	 * to above the trigger threshold.  If the RX FIFO is already
++	 * full to the threshold this can't happen and RXIS will now be
++	 * stuck off.  Drain the RX FIFO explicitly to fix this:
++	 */
++	for (i = 0; i < ARK_UART_FIFOSIZE * 2; ++i) {
++		if (ark_uart_read(uap, UART01x_FR) & UART01x_FR_RXFE)
++			break;
++
++		ark_uart_read(uap, UART01x_DR);
++	}
++
++	uap->im = UART011_RTIM | UART011_RXIM;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++
++	uart_port_unlock_irq(port);
++
++	return 0;
++}
++
++static void ark_uart_shutdown(struct uart_port *port)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned int val;
++
++	/* mask all interrupts and clear all pending ones */
++	uart_port_lock_irq(port);
++	uap->im = 0;
++	ark_uart_write(uap->im, uap, UART011_IMSC);
++	ark_uart_write(0xffff, uap, UART011_ICR);
++	uart_port_unlock_irq(port);
++
++	free_irq(port->irq, uap);
++
++	/*
++	 * Stop receiving. RTS and DTR are preserved, to be restored by
++	 * startup().
++	 */
++	port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
++	uart_port_lock_irq(port);
++	val = ark_uart_read(uap, UART011_CR);
++	val &= UART011_CR_RTS | UART011_CR_DTR;
++	val |= UART01x_CR_UARTEN | UART011_CR_TXE;
++	ark_uart_write(val, uap, UART011_CR);
++	uart_port_unlock_irq(port);
++
++	/* disable break condition and fifos */
++	val = ark_uart_read(uap, UART011_LCRH);
++	val &= ~(UART01x_LCRH_BRK | UART01x_LCRH_FEN);
++	ark_uart_write(val, uap, UART011_LCRH);
++
++	clk_disable_unprepare(uap->clk);
++	/* Optionally let pins go into sleep states */
++	pinctrl_pm_select_sleep_state(port->dev);
++}
++
++static void ark_uart_set_termios(struct uart_port *port,
++				 struct ktermios *termios,
++				 const struct ktermios *old)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++	unsigned int lcr_h, cr, baud, quot;
++	unsigned long flags;
++
++	/*
++	 * Ask the core to calculate the divisor for us.
++	 */
++	baud = uart_get_baud_rate(port, termios, old, 0, port->uartclk / 16);
++	quot = DIV_ROUND_CLOSEST(port->uartclk * 4, baud);
++
++	switch (termios->c_cflag & CSIZE) {
++	case CS5:
++		lcr_h = UART01x_LCRH_WLEN_5;
++		break;
++	case CS6:
++		lcr_h = UART01x_LCRH_WLEN_6;
++		break;
++	case CS7:
++		lcr_h = UART01x_LCRH_WLEN_7;
++		break;
++	default: // CS8
++		lcr_h = UART01x_LCRH_WLEN_8;
++		break;
++	}
++	if (termios->c_cflag & CSTOPB)
++		lcr_h |= UART01x_LCRH_STP2;
++	if (termios->c_cflag & PARENB) {
++		lcr_h |= UART01x_LCRH_PEN;
++		if (!(termios->c_cflag & PARODD))
++			lcr_h |= UART01x_LCRH_EPS;
++		if (termios->c_cflag & CMSPAR)
++			lcr_h |= UART011_LCRH_SPS;
++	}
++	lcr_h |= UART01x_LCRH_FEN;
++
++	uart_port_lock_irqsave(port, &flags);
++
++	/*
++	 * Update the per-port timeout.
++	 */
++	uart_update_timeout(port, termios->c_cflag, baud);
++
++	port->read_status_mask = UART011_DR_OE | 255;
++	if (termios->c_iflag & INPCK)
++		port->read_status_mask |= UART011_DR_FE | UART011_DR_PE;
++	if (termios->c_iflag & (IGNBRK | BRKINT | PARMRK))
++		port->read_status_mask |= UART011_DR_BE;
++
++	/*
++	 * Characters to ignore
++	 */
++	port->ignore_status_mask = 0;
++	if (termios->c_iflag & IGNPAR)
++		port->ignore_status_mask |= UART011_DR_FE | UART011_DR_PE;
++	if (termios->c_iflag & IGNBRK) {
++		port->ignore_status_mask |= UART011_DR_BE;
++		/*
++		 * If we're ignoring parity and break indicators,
++		 * ignore overruns too (for real raw support).
++		 */
++		if (termios->c_iflag & IGNPAR)
++			port->ignore_status_mask |= UART011_DR_OE;
++	}
++
++	/*
++	 * Ignore all characters if CREAD is not set.
++	 */
++	if ((termios->c_cflag & CREAD) == 0)
++		port->ignore_status_mask |= UART_DUMMY_DR_RX;
++
++	if (UART_ENABLE_MS(port, termios->c_cflag))
++		ark_uart_enable_ms(port);
++
++	/* first, disable everything */
++	cr = ark_uart_read(uap, UART011_CR);
++	ark_uart_write(0, uap, UART011_CR);
++
++	if (termios->c_cflag & CRTSCTS) {
++		if (cr & UART011_CR_RTS)
++			cr |= UART011_CR_RTSEN;
++
++		cr |= UART011_CR_CTSEN;
++		port->status |= UPSTAT_AUTOCTS | UPSTAT_AUTORTS;
++	} else {
++		cr &= ~(UART011_CR_CTSEN | UART011_CR_RTSEN);
++		port->status &= ~(UPSTAT_AUTOCTS | UPSTAT_AUTORTS);
++	}
++
++	/* Set baud rate. LCRH must be written after FBRD and IBRD. */
++	ark_uart_write(quot & 0x3f, uap, UART011_FBRD);
++	ark_uart_write(quot >> 6, uap, UART011_IBRD);
++	ark_uart_write(lcr_h, uap, UART011_LCRH);
++
++	/* Receive was disabled during shutdown */
++	cr |= UART011_CR_RXE;
++	ark_uart_write(cr, uap, UART011_CR);
++
++	uart_port_unlock_irqrestore(port, flags);
++}
++
++static const char *ark_uart_type(struct uart_port *port)
++{
++	return port->type == PORT_AMBA ? "ARK" : NULL;
++}
++
++static void ark_uart_config_port(struct uart_port *port, int flags)
++{
++	if (flags & UART_CONFIG_TYPE)
++		port->type = PORT_AMBA;
++}
++
++/*
++ * verify the new serial_struct (for TIOCSSERIAL).
++ */
++static int ark_uart_verify_port(struct uart_port *port, struct serial_struct *ser)
++{
++	if (ser->type != PORT_UNKNOWN && ser->type != PORT_AMBA)
++		return -EINVAL;
++	if (ser->irq < 0 || ser->irq >= irq_get_nr_irqs())
++		return -EINVAL;
++	if (ser->baud_base < 9600)
++		return -EINVAL;
++	if (port->mapbase != (unsigned long)ser->iomem_base)
++		return -EINVAL;
++	return 0;
++}
++
++static const struct uart_ops ark_uart_pops = {
++	.tx_empty	= ark_uart_tx_empty,
++	.set_mctrl	= ark_uart_set_mctrl,
++	.get_mctrl	= ark_uart_get_mctrl,
++	.stop_tx	= ark_uart_stop_tx,
++	.start_tx	= ark_uart_start_tx,
++	.stop_rx	= ark_uart_stop_rx,
++	.throttle	= ark_uart_throttle,
++	.unthrottle	= ark_uart_unthrottle,
++	.enable_ms	= ark_uart_enable_ms,
++	.break_ctl	= ark_uart_break_ctl,
++	.startup	= ark_uart_startup,
++	.shutdown	= ark_uart_shutdown,
++	.set_termios	= ark_uart_set_termios,
++	.type		= ark_uart_type,
++	.config_port	= ark_uart_config_port,
++	.verify_port	= ark_uart_verify_port,
++};
++
++#ifdef CONFIG_SERIAL_ARKMICRO_CONSOLE
++
++static void ark_uart_console_putchar(struct uart_port *port, unsigned char ch)
++{
++	struct ark_uart_port *uap = to_ark_port(port);
++
++	while (ark_uart_read(uap, UART01x_FR) & UART01x_FR_TXFF)
++		cpu_relax();
++	ark_uart_write(ch, uap, UART01x_DR);
++}
++
++static void ark_uart_console_write(struct console *co, const char *s,
++				   unsigned int count)
++{
++	struct ark_uart_port *uap = ark_ports[co->index];
++	unsigned int old_cr, new_cr;
++	unsigned long flags;
++	int locked = 1;
++
++	if (oops_in_progress)
++		locked = uart_port_trylock_irqsave(&uap->port, &flags);
++	else
++		uart_port_lock_irqsave(&uap->port, &flags);
++
++	/*
++	 *	First save the CR then disable the interrupts
++	 */
++	old_cr = ark_uart_read(uap, UART011_CR);
++	new_cr = old_cr & ~UART011_CR_CTSEN;
++	new_cr |= UART01x_CR_UARTEN | UART011_CR_TXE;
++	ark_uart_write(new_cr, uap, UART011_CR);
++
++	uart_console_write(&uap->port, s, count, ark_uart_console_putchar);
++
++	/*
++	 *	Finally, wait for transmitter to become empty and restore the
++	 *	TCR.
++	 */
++	while (ark_uart_read(uap, UART01x_FR) & UART01x_FR_BUSY)
++		cpu_relax();
++	ark_uart_write(old_cr, uap, UART011_CR);
++
++	if (locked)
++		uart_port_unlock_irqrestore(&uap->port, flags);
++}
++
++static void ark_uart_console_get_options(struct ark_uart_port *uap, int *baud,
++					 int *parity, int *bits)
++{
++	unsigned int lcr_h, ibrd, fbrd;
++
++	if (!(ark_uart_read(uap, UART011_CR) & UART01x_CR_UARTEN))
++		return;
++
++	lcr_h = ark_uart_read(uap, UART011_LCRH);
++
++	*parity = 'n';
++	if (lcr_h & UART01x_LCRH_PEN) {
++		if (lcr_h & UART01x_LCRH_EPS)
++			*parity = 'e';
++		else
++			*parity = 'o';
++	}
++
++	if ((lcr_h & 0x60) == UART01x_LCRH_WLEN_7)
++		*bits = 7;
++	else
++		*bits = 8;
++
++	ibrd = ark_uart_read(uap, UART011_IBRD);
++	fbrd = ark_uart_read(uap, UART011_FBRD);
++
++	*baud = uap->port.uartclk * 4 / (64 * ibrd + fbrd);
++}
++
++static int ark_uart_console_setup(struct console *co, char *options)
++{
++	struct ark_uart_port *uap;
++	int baud = 38400;
++	int bits = 8;
++	int parity = 'n';
++	int flow = 'n';
++	int ret;
++
++	/*
++	 * Check whether an invalid uart number has been specified, and
++	 * if so, search for the first available port that does have
++	 * console support.
++	 */
++	if (co->index >= UART_NR)
++		co->index = 0;
++	uap = ark_ports[co->index];
++	if (!uap)
++		return -ENODEV;
++
++	/* Allow pins to be muxed in and configured */
++	pinctrl_pm_select_default_state(uap->port.dev);
++
++	ret = clk_prepare_enable(uap->clk);
++	if (ret)
++		return ret;
++
++	uap->port.uartclk = clk_get_rate(uap->clk);
++
++	if (options)
++		uart_parse_options(options, &baud, &parity, &bits, &flow);
++	else
++		ark_uart_console_get_options(uap, &baud, &parity, &bits);
++
++	return uart_set_options(&uap->port, co, baud, parity, bits, flow);
++}
++
++static int ark_uart_console_exit(struct console *co)
++{
++	clk_disable_unprepare(ark_ports[co->index]->clk);
++
++	return 0;
++}
++
++static struct uart_driver ark_uart_reg;
++static struct console ark_console = {
++	.name		= "ttyS",
++	.write		= ark_uart_console_write,
++	.device		= uart_console_device,
++	.setup		= ark_uart_console_setup,
++	.exit		= ark_uart_console_exit,
++	.flags		= CON_PRINTBUFFER | CON_ANYTIME,
++	.index		= -1,
++	.data		= &ark_uart_reg,
++};
++
++#define ARK_CONSOLE	(&ark_console)
++
++static void ark_uart_early_putc(struct uart_port *port, unsigned char c)
++{
++	while (readl(port->membase + UART01x_FR) & UART01x_FR_TXFF)
++		cpu_relax();
++	writeb(c, port->membase + UART01x_DR);
++	while (readl(port->membase + UART01x_FR) & UART01x_FR_BUSY)
++		cpu_relax();
++}
++
++static void ark_uart_early_write(struct console *con, const char *s,
++				 unsigned int n)
++{
++	struct earlycon_device *dev = con->data;
++
++	uart_console_write(&dev->port, s, n, ark_uart_early_putc);
++}
++
++/* Used if the kernel command line has "earlycon" with no address */
++static int __init ark_uart_early_console_setup(struct earlycon_device *device,
++					       const char *opt)
++{
++	if (!device->port.membase)
++		return -ENODEV;
++
++	device->con->write = ark_uart_early_write;
++
++	return 0;
++}
++OF_EARLYCON_DECLARE(ark_uart, "arkmicro,ark-uart", ark_uart_early_console_setup);
++
++#else
++#define ARK_CONSOLE	NULL
++#endif
++
++static struct uart_driver ark_uart_reg = {
++	.owner			= THIS_MODULE,
++	.driver_name		= "ttyS",
++	.dev_name		= "ttyS",
++	.major			= SERIAL_ARK_MAJOR,
++	.minor			= SERIAL_ARK_MINOR,
++	.nr			= UART_NR,
++	.cons			= ARK_CONSOLE,
++};
++
++static int ark_uart_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ark_uart_port *uap;
++	struct resource *res;
++	int line, ret;
++
++	line = of_alias_get_id(dev->of_node, "serial");
++	if (line < 0 || line >= UART_NR || ark_ports[line])
++		return dev_err_probe(dev, -EINVAL, "no usable serial alias\n");
++
++	uap = devm_kzalloc(dev, sizeof(*uap), GFP_KERNEL);
++	if (!uap)
++		return -ENOMEM;
++
++	uap->clk = devm_clk_get(dev, NULL);
++	if (IS_ERR(uap->clk))
++		return PTR_ERR(uap->clk);
++
++	ret = platform_get_irq(pdev, 0);
++	if (ret < 0)
++		return ret;
++	uap->port.irq = ret;
++
++	uap->port.membase = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(uap->port.membase))
++		return PTR_ERR(uap->port.membase);
++
++	uap->port.dev = dev;
++	uap->port.mapbase = res->start;
++	uap->port.iotype = UPIO_MEM;
++	uap->port.fifosize = ARK_UART_FIFOSIZE;
++	uap->port.ops = &ark_uart_pops;
++	uap->port.flags = UPF_BOOT_AUTOCONF;
++	uap->port.has_sysrq = IS_ENABLED(CONFIG_SERIAL_ARKMICRO_CONSOLE);
++	uap->port.line = line;
++	uap->port.uartclk = clk_get_rate(uap->clk);
++
++	/* Ensure interrupts from this UART are masked and cleared */
++	ark_uart_write(0, uap, UART011_IMSC);
++	ark_uart_write(0xffff, uap, UART011_ICR);
++
++	ark_ports[line] = uap;
++	platform_set_drvdata(pdev, uap);
++
++	ret = uart_add_one_port(&ark_uart_reg, &uap->port);
++	if (ret)
++		ark_ports[line] = NULL;
++
++	return ret;
++}
++
++static int ark_uart_suspend(struct device *dev)
++{
++	struct ark_uart_port *uap = dev_get_drvdata(dev);
++
++	return uart_suspend_port(&ark_uart_reg, &uap->port);
++}
++
++static int ark_uart_resume(struct device *dev)
++{
++	struct ark_uart_port *uap = dev_get_drvdata(dev);
++
++	return uart_resume_port(&ark_uart_reg, &uap->port);
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ark_uart_pm_ops, ark_uart_suspend,
++				ark_uart_resume);
++
++static const struct of_device_id ark_uart_of_match[] = {
++	{ .compatible = "arkmicro,ark-uart", },
++	{ /* sentinel */ }
++};
++
++static struct platform_driver ark_uart_platform_driver = {
++	.probe		= ark_uart_probe,
++	.driver	= {
++		.name	= "ark-uart",
++		.of_match_table = ark_uart_of_match,
++		.pm	= pm_sleep_ptr(&ark_uart_pm_ops),
++		.suppress_bind_attrs = true,
++	},
++};
++
++static int __init ark_uart_init(void)
++{
++	int ret;
++
++	ret = uart_register_driver(&ark_uart_reg);
++	if (ret)
++		return ret;
++
++	ret = platform_driver_register(&ark_uart_platform_driver);
++	if (ret)
++		uart_unregister_driver(&ark_uart_reg);
++
++	return ret;
++}
++/* Early, because it's the console */
++arch_initcall(ark_uart_init);

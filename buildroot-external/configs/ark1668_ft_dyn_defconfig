@@ -157,8 +157,6 @@ BR2_PACKAGE_BLUETOOTHD_TEST=y
 BR2_PACKAGE_RTK_HCIATTACH_TEST=y
 BR2_PACKAGE_DMESG_TOOL=y
 
-BR2_PACKAGE_ARK1668FT=y
-
 # host-fakeroot 1.20.2 doesn't compile against a modern host glibc
 # (missing _STAT_VER, dropped from public headers ~glibc 2.32+) --
 # real error hit building on this dev machine (glibc 2.36). Patch

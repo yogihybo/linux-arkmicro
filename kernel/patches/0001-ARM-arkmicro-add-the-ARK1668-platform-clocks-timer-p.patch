@@ -1,0 +1,3691 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:33 +1100
+Subject: [PATCH] ARM: arkmicro: add the ARK1668: platform, clocks, timer,
+ pins, device tree
+
+---
+ arch/arm/Kconfig                              |   2 +
+ arch/arm/Kconfig.debug                        |  11 +-
+ arch/arm/Makefile                             |   1 +
+ arch/arm/boot/dts/Makefile                    |   1 +
+ arch/arm/boot/dts/arkmicro/Makefile           |   3 +
+ .../boot/dts/arkmicro/ark1668-pinctrl.dtsi    | 228 +++++
+ arch/arm/boot/dts/arkmicro/ark1668.dtsi       | 874 ++++++++++++++++++
+ .../boot/dts/arkmicro/ark1668_limcet_p305.dts | 373 ++++++++
+ arch/arm/mach-arkmicro/Kconfig                |  22 +
+ arch/arm/mach-arkmicro/Makefile               |   2 +
+ arch/arm/mach-arkmicro/ark1668.c              |  15 +
+ drivers/clk/Makefile                          |   1 +
+ drivers/clk/arkmicro/Makefile                 |   6 +
+ drivers/clk/arkmicro/clk-ark.h                |  41 +
+ drivers/clk/arkmicro/clk-pll.c                | 234 +++++
+ drivers/clk/arkmicro/clk-sys.c                | 264 ++++++
+ drivers/clocksource/Kconfig                   |   9 +
+ drivers/clocksource/Makefile                  |   1 +
+ drivers/clocksource/timer-arkmicro.c          | 203 ++++
+ drivers/gpio/Kconfig                          |   9 +
+ drivers/gpio/Makefile                         |   1 +
+ drivers/gpio/gpio-ark.c                       | 374 ++++++++
+ drivers/pinctrl/Kconfig                       |   9 +
+ drivers/pinctrl/Makefile                      |   1 +
+ drivers/pinctrl/pinctrl-ark.c                 | 669 ++++++++++++++
+ include/dt-bindings/clock/ark-clk.h           |  24 +
+ include/dt-bindings/pinctrl/ark-pinfunc.h     |  30 +
+ 27 files changed, 3407 insertions(+), 1 deletion(-)
+ create mode 100644 arch/arm/boot/dts/arkmicro/Makefile
+ create mode 100644 arch/arm/boot/dts/arkmicro/ark1668-pinctrl.dtsi
+ create mode 100755 arch/arm/boot/dts/arkmicro/ark1668.dtsi
+ create mode 100644 arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
+ create mode 100644 arch/arm/mach-arkmicro/Kconfig
+ create mode 100644 arch/arm/mach-arkmicro/Makefile
+ create mode 100644 arch/arm/mach-arkmicro/ark1668.c
+ create mode 100644 drivers/clk/arkmicro/Makefile
+ create mode 100644 drivers/clk/arkmicro/clk-ark.h
+ create mode 100644 drivers/clk/arkmicro/clk-pll.c
+ create mode 100644 drivers/clk/arkmicro/clk-sys.c
+ create mode 100644 drivers/clocksource/timer-arkmicro.c
+ create mode 100644 drivers/gpio/gpio-ark.c
+ create mode 100644 drivers/pinctrl/pinctrl-ark.c
+ create mode 100644 include/dt-bindings/clock/ark-clk.h
+ create mode 100644 include/dt-bindings/pinctrl/ark-pinfunc.h
+
+diff --git a/arch/arm/Kconfig b/arch/arm/Kconfig
+index b4ef6a27e..d12d2e477 100644
+--- a/arch/arm/Kconfig
++++ b/arch/arm/Kconfig
+@@ -361,6 +361,8 @@ source "arch/arm/mach-actions/Kconfig"
+ 
+ source "arch/arm/mach-alpine/Kconfig"
+ 
++source "arch/arm/mach-arkmicro/Kconfig"
++
+ source "arch/arm/mach-artpec/Kconfig"
+ 
+ source "arch/arm/mach-aspeed/Kconfig"
+diff --git a/arch/arm/Kconfig.debug b/arch/arm/Kconfig.debug
+index 366f162e1..39f03278c 100644
+--- a/arch/arm/Kconfig.debug
++++ b/arch/arm/Kconfig.debug
+@@ -1401,6 +1401,14 @@ choice
+ 		  options; the platform specific options are deprecated
+ 		  and will be soon removed.
+ 
++	config DEBUG_ARKMICRO_UART
++		bool "Kernel low-level debugging messages via Arkmicro UART0"
++		depends on ARCH_ARKMICRO
++		select DEBUG_UART_PL01X
++		help
++		  Say Y here if you want kernel low-level debugging support
++		  on Arkmicro platforms.
++
+ endchoice
+ 
+ config DEBUG_AT91_UART
+@@ -1631,6 +1639,7 @@ config DEBUG_UART_PHYS
+ 	default 0xe6ee0000 if DEBUG_RCAR_GEN2_SCIF4
+ 	default 0xe8008000 if DEBUG_R7S72100_SCIF2 || DEBUG_R7S9210_SCIF2
+ 	default 0xe8009000 if DEBUG_R7S9210_SCIF4
++	default 0xe4200000 if DEBUG_ARKMICRO_UART
+ 	default 0xf0000000 if DEBUG_DIGICOLOR_UA0
+ 	default 0xf1012000 if DEBUG_MVEBU_UART0_ALTERNATE
+ 	default 0xf1012100 if DEBUG_MVEBU_UART1_ALTERNATE
+@@ -1700,7 +1709,7 @@ config DEBUG_UART_VIRT
+ 	default 0xf1f02800 if DEBUG_SUNXI_R_UART
+ 	default 0xf31004c0 if DEBUG_MESON_UARTAO
+ 	default 0xf4090000 if DEBUG_LPC32XX
+-	default 0xf4200000 if DEBUG_GEMINI
++	default 0xf4200000 if DEBUG_GEMINI || DEBUG_ARKMICRO_UART
+ 	default 0xf6200000 if DEBUG_PXA_UART1
+ 	default 0xf7000000 if DEBUG_SUN9I_UART0
+ 	default 0xf7000000 if DEBUG_S3C64XX_UART && DEBUG_S3C_UART0
+diff --git a/arch/arm/Makefile b/arch/arm/Makefile
+index b7de4b6b2..3647a36ea 100644
+--- a/arch/arm/Makefile
++++ b/arch/arm/Makefile
+@@ -174,6 +174,7 @@ textofs-$(CONFIG_ARCH_AXXIA) := 0x00308000
+ # by CONFIG_* macro name.
+ machine-$(CONFIG_ARCH_ACTIONS)		+= actions
+ machine-$(CONFIG_ARCH_ALPINE)		+= alpine
++machine-$(CONFIG_ARCH_ARKMICRO)	+= arkmicro
+ machine-$(CONFIG_ARCH_ARTPEC)		+= artpec
+ machine-$(CONFIG_ARCH_ASPEED)           += aspeed
+ machine-$(CONFIG_ARCH_AT91)		+= at91
+diff --git a/arch/arm/boot/dts/Makefile b/arch/arm/boot/dts/Makefile
+index efe38eb25..f087236cc 100644
+--- a/arch/arm/boot/dts/Makefile
++++ b/arch/arm/boot/dts/Makefile
+@@ -5,6 +5,7 @@ subdir-y += allwinner
+ subdir-y += alphascale
+ subdir-y += amazon
+ subdir-y += amlogic
++subdir-y += arkmicro
+ subdir-y += arm
+ subdir-y += aspeed
+ subdir-y += axis
+diff --git a/arch/arm/boot/dts/arkmicro/Makefile b/arch/arm/boot/dts/arkmicro/Makefile
+new file mode 100644
+index 000000000..88e91570d
+--- /dev/null
++++ b/arch/arm/boot/dts/arkmicro/Makefile
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: GPL-2.0
++dtb-$(CONFIG_SOC_ARK1668) += \
++	ark1668_limcet_p305.dtb
+diff --git a/arch/arm/boot/dts/arkmicro/ark1668-pinctrl.dtsi b/arch/arm/boot/dts/arkmicro/ark1668-pinctrl.dtsi
+new file mode 100644
+index 000000000..759517960
+--- /dev/null
++++ b/arch/arm/boot/dts/arkmicro/ark1668-pinctrl.dtsi
+@@ -0,0 +1,228 @@
++#include <dt-bindings/pinctrl/ark-pinfunc.h>
++
++&pinctrl0 {
++    lcd {
++        pinctrl_lcd_hi_impedance: lcd-hi-impedance {
++            ark,pins =
++                <ARK_PBANK_0 2 ARK_PVAL_7		/* r0 */
++                    ARK_PBANK_0 3 ARK_PVAL_7		/* r1 */
++                    ARK_PBANK_0 4 ARK_PVAL_5		/* r2 */
++                    ARK_PBANK_0 5 ARK_PVAL_5		/* r3 */
++                    ARK_PBANK_0 6 ARK_PVAL_5		/* r4 */
++                    ARK_PBANK_0 7 ARK_PVAL_5		/* r5 */
++                    ARK_PBANK_0 8 ARK_PVAL_5		/* r6 */
++                    ARK_PBANK_0 9 ARK_PVAL_5		/* r7 */
++                    ARK_PBANK_0 10 ARK_PVAL_0		/* g0 */
++                    ARK_PBANK_0 11 ARK_PVAL_0		/* g1 */
++                    ARK_PBANK_0 12 ARK_PVAL_0		/* g2 */
++                    ARK_PBANK_0 13 ARK_PVAL_0		/* g3 */
++                    ARK_PBANK_0 14 ARK_PVAL_0		/* g4 */
++                    ARK_PBANK_0 15 ARK_PVAL_0		/* g5 */
++                    ARK_PBANK_0 16 ARK_PVAL_0		/* g6 */
++                    ARK_PBANK_0 17 ARK_PVAL_0		/* g7 */
++                    ARK_PBANK_0 18 ARK_PVAL_0		/* b0 */
++                    ARK_PBANK_0 19 ARK_PVAL_0		/* b1 */
++                    ARK_PBANK_0 20 ARK_PVAL_0		/* b2 */
++                    ARK_PBANK_0 21 ARK_PVAL_0		/* b3 */
++                    ARK_PBANK_0 22 ARK_PVAL_0		/* b4 */
++                    ARK_PBANK_0 23 ARK_PVAL_0		/* b5 */
++                    ARK_PBANK_0 24 ARK_PVAL_0		/* b6 */
++                    ARK_PBANK_0 25 ARK_PVAL_0		/* b7 */
++                    ARK_PBANK_0 26 ARK_PVAL_0		/* de */
++                    ARK_PBANK_0 27 ARK_PVAL_0		/* clk */
++                    ARK_PBANK_0 28 ARK_PVAL_0  	/* vsync */
++                    ARK_PBANK_0 29 ARK_PVAL_0>;	/* hsync */
++        };
++
++        pinctrl_lcd_base: lcd-base-0 {
++            ark,pins =
++                <ARK_PBANK_0 26 ARK_PVAL_1		/* de */
++                    ARK_PBANK_0 27 ARK_PVAL_1		/* clk */
++                    ARK_PBANK_0 28 ARK_PVAL_1  	/* vsync */
++                    ARK_PBANK_0 29 ARK_PVAL_1>;	/* hsync */
++        };
++
++        pinctrl_lcd_rgb888: lcd-rgb-0 {
++            ark,pins =
++                <ARK_PBANK_0 2 ARK_PVAL_1		/* r0 */
++                    ARK_PBANK_0 3 ARK_PVAL_1		/* r1 */
++                    ARK_PBANK_0 4 ARK_PVAL_1		/* r2 */
++                    ARK_PBANK_0 5 ARK_PVAL_1		/* r3 */
++                    ARK_PBANK_0 6 ARK_PVAL_1		/* r4 */
++                    ARK_PBANK_0 7 ARK_PVAL_1		/* r5 */
++                    ARK_PBANK_0 8 ARK_PVAL_1		/* r6 */
++                    ARK_PBANK_0 9 ARK_PVAL_1		/* r7 */
++                    ARK_PBANK_0 10 ARK_PVAL_1		/* g0 */
++                    ARK_PBANK_0 11 ARK_PVAL_1		/* g1 */
++                    ARK_PBANK_0 12 ARK_PVAL_1		/* g2 */
++                    ARK_PBANK_0 13 ARK_PVAL_1		/* g3 */
++                    ARK_PBANK_0 14 ARK_PVAL_1		/* g4 */
++                    ARK_PBANK_0 15 ARK_PVAL_1		/* g5 */
++                    ARK_PBANK_0 16 ARK_PVAL_1		/* g6 */
++                    ARK_PBANK_0 17 ARK_PVAL_1		/* g7 */
++                    ARK_PBANK_0 18 ARK_PVAL_1		/* b0 */
++                    ARK_PBANK_0 19 ARK_PVAL_1		/* b1 */
++                    ARK_PBANK_0 20 ARK_PVAL_1		/* b2 */
++                    ARK_PBANK_0 21 ARK_PVAL_1		/* b3 */
++                    ARK_PBANK_0 22 ARK_PVAL_1		/* b4 */
++                    ARK_PBANK_0 23 ARK_PVAL_1		/* b5 */
++                    ARK_PBANK_0 24 ARK_PVAL_1		/* b6 */
++                    ARK_PBANK_0 25 ARK_PVAL_1>;	/* b7 */
++        };
++
++        pinctrl_lcd_lvds: lcd-lvds-0 {
++            ark,pins =
++                <ARK_PBANK_2 8 ARK_PVAL_0		/* lvds an */
++                    ARK_PBANK_2 9 ARK_PVAL_0		/* lvds ap */
++                    ARK_PBANK_2 10 ARK_PVAL_0		/* lvds bn */
++                    ARK_PBANK_2 11 ARK_PVAL_0		/* lvds bp */
++                    ARK_PBANK_2 13 ARK_PVAL_0		/* lvds clkn */
++                    ARK_PBANK_2 14 ARK_PVAL_0		/* lvds clkp */
++                    ARK_PBANK_4 0 ARK_PVAL_0		/* lvds cn */
++                    ARK_PBANK_4 1 ARK_PVAL_0		/* lvds cp */
++                    ARK_PBANK_0 2 ARK_PVAL_0		/* lvds dn */
++                    ARK_PBANK_0 3 ARK_PVAL_0>;		/* lvds dp */
++            group-mux = <0x1e0 31 1 1>;			/* lvds pad */
++        };
++    };
++
++    nand0 {
++        pinctrl_nand: nand-0 {
++            ark,pins =
++                <ARK_PBANK_1 7 ARK_PVAL_1		/* data */
++                    ARK_PBANK_1 8 ARK_PVAL_1
++                    ARK_PBANK_1 9 ARK_PVAL_1
++                    ARK_PBANK_1 10 ARK_PVAL_1
++                    ARK_PBANK_1 11 ARK_PVAL_1
++                    ARK_PBANK_1 12 ARK_PVAL_1
++                    ARK_PBANK_1 13 ARK_PVAL_1
++                    ARK_PBANK_1 14 ARK_PVAL_1
++                    ARK_PBANK_1 15 ARK_PVAL_1		/* cle */
++                    ARK_PBANK_1 16 ARK_PVAL_1		/* ale */
++                    ARK_PBANK_1 17 ARK_PVAL_1		/* ren */
++                    ARK_PBANK_1 18 ARK_PVAL_1		/* wen */
++                    ARK_PBANK_1 19 ARK_PVAL_1		/* rb0 */
++                    ARK_PBANK_1 20 ARK_PVAL_1>;	/* cen0 */
++        };
++    };
++
++    uart0 {
++        pinctrl_uart0: uart0-0 {
++            ark,pins =
++                <ARK_PBANK_1 30 ARK_PVAL_1		/* uart0 rx */
++                    ARK_PBANK_1 31 ARK_PVAL_1>;	/* uart0 tx */
++        };
++    };
++
++    uart1 {
++        pinctrl_uart1: uart1-0 {
++            ark,pins =
++                <ARK_PBANK_2 0 ARK_PVAL_1		/* uart1 rx */
++                    ARK_PBANK_2 1 ARK_PVAL_1>;		/* uart1 tx */
++        };
++    };
++
++    uart2 {
++        pinctrl_uart2: uart2-0 {
++            ark,pins =
++                <ARK_PBANK_2 2 ARK_PVAL_1		/* uart2 rx */
++                    ARK_PBANK_2 3 ARK_PVAL_1>;		/* uart2 tx */
++        };
++    };
++
++    uart3 {
++        pinctrl_uart3: uart3-0 {
++            ark,pins =
++                <ARK_PBANK_2 4 ARK_PVAL_1		/* uart3 rx */
++                    ARK_PBANK_2 5 ARK_PVAL_1>;		/* uart3 tx */
++        };
++    };
++
++    uart4 {
++        pinctrl_uart4: uart4-0 {
++            ark,pins =
++                <ARK_PBANK_3 24 ARK_PVAL_1		/* uart4 rx */
++                    ARK_PBANK_3 23 ARK_PVAL_1>;		/* uart4 tx */
++        };
++    };
++
++    uart5 {
++        pinctrl_uart5: uart5-0 {
++            ark,pins =
++                <ARK_PBANK_3 28 ARK_PVAL_1		/* uart5 rx */
++                    ARK_PBANK_3 27 ARK_PVAL_1>;		/* uart5 tx */
++        };
++    };
++
++    pwm {
++        pinctrl_pwm1: pwm-1 {
++            ark,pins =
++                <ARK_PBANK_2 15 ARK_PVAL_1>;
++        };
++    };
++
++    spi {
++        pinctrl_ecspi0: ecspi-0 {
++            ark,pins =
++                <ARK_PBANK_3 1 ARK_PVAL_1		/* clk */
++                    ARK_PBANK_3 2 ARK_PVAL_1	/* rxd */
++                    ARK_PBANK_3 3 ARK_PVAL_1>;	/* txd */
++            group-mux = <0x1e8 1 1 0>;
++        };
++    };
++
++    i2s {
++        pinctrl_i2sadc_sync: i2s1-sync {
++            ark,pins =
++                <ARK_PBANK_2 18 ARK_PVAL_3>;		/* i2s1 sync */
++            group-mux = <0x1e8 8 1 1>;
++        };
++
++        pinctrl_i2sadc_sadata: i2s1-sadata {
++            ark,pins =
++                <ARK_PBANK_2 19 ARK_PVAL_3>;		/* i2s1 sadata */
++            group-mux = <0x1e8 9 1 1>;
++        };
++
++        pinctrl_i2sadc_bclk: i2s1-bclk {
++            ark,pins =
++                <ARK_PBANK_2 20 ARK_PVAL_3>;	/* i2s1 bclk */
++            group-mux = <0x1e8 10 1 1>;
++        };
++
++        pinctrl_i2sadc_mclk: i2s1-mclk {
++            ark,pins =
++                <ARK_PBANK_3 31 ARK_PVAL_1>;		/* i2s1 mclk */
++        };
++
++        pinctrl_i2sadc_sadata_in: i2s1-sadata-in {
++            ark,pins =
++                <ARK_PBANK_4 2 ARK_PVAL_0>;		/* i2s1 sadata in */
++        };
++    };
++
++    i2c0 {
++        pinctrl_i2c0: i2c0-0 {
++            ark,pins =
++                <ARK_PBANK_2 6 ARK_PVAL_2		/* i2c0 scl */
++                    ARK_PBANK_2 7 ARK_PVAL_2>;	/* i2c0 sda */
++        };
++    };
++
++    pwm {
++        pinctrl_pwm1: pwm-1 {
++            ark,pins =
++                <ARK_PBANK_2 15 ARK_PVAL_1>;
++        };
++
++        pinctrl_pwm2: pwm-2 {
++            ark,pins =
++                <ARK_PBANK_2 16 ARK_PVAL_1>;
++        };
++
++        pinctrl_pwm3: pwm-3 {
++            ark,pins =
++                <ARK_PBANK_2 17 ARK_PVAL_1>;
++        };
++    };
++};
+diff --git a/arch/arm/boot/dts/arkmicro/ark1668.dtsi b/arch/arm/boot/dts/arkmicro/ark1668.dtsi
+new file mode 100755
+index 000000000..2c82052c0
+--- /dev/null
++++ b/arch/arm/boot/dts/arkmicro/ark1668.dtsi
+@@ -0,0 +1,874 @@
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/clock/ark-clk.h>
++
++/ {
++	#address-cells = <1>;
++	#size-cells = <1>;
++	model = "ARM Arkmicro ark1668 SoC";
++	compatible = "arkmicro,ark1668";
++
++	aliases {
++		/* root=/dev/mmcblk0p2 has to be the SD card */
++		mmc0 = &mmc0;
++		mmc1 = &mmc1;
++		serial0 = &uart0;
++		serial1 = &uart1;
++		serial2 = &uart2;
++		serial3 = &uart3;
++		hsserial0 = &uart4;
++		hsserial1 = &uart5;
++		gpio0 = &gpio0;
++		gpio1 = &gpio1;
++		gpio2 = &gpio2;
++		gpio3 = &gpio3;
++        usb0 = &usb0;
++        usb1 = &usb1;
++        phy0 = &usb0_phy;
++        phy1 = &usb1_phy;
++	};
++
++	chosen {
++		bootargs = "console=ttyS0,115200 earlyprintk loglevel=8 clk_ignore_unused";
++		stdout-path = "serial0:115200n8";
++	};
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a5";
++			reg = <0>;
++			next-level-cache = <&L2>;
++		};
++	};
++
++	memory {
++		device_type = "memory";
++		reg = <0x0 0xf000000>;	//2Gb
++		//reg = <0x0 0x8000000>;	//1Gb
++	};
++
++	reserved-memory {
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		/*
++		 * The screen's picture buffer: the lcdc node's second register
++		 * range. U-Boot shows its picture from here, and Linux takes
++		 * it over. mem=180M on the command line already keeps Linux
++		 * below it. This says so explicitly.
++		 */
++		lcd_fb: framebuffer@b400000 {
++			reg = <0x0b400000 0xa00000>;
++			no-map;
++		};
++	};
++
++	L2: cache-controller@70000000 {
++		compatible = "arm,pl310-cache";
++		reg = <0x70000000 0x1000>;
++		cache-unified;
++		cache-level = <2>;
++	};
++
++	vicl: interrupt-controller@e0c00000 {
++		compatible = "arm,pl192-vic";
++		interrupt-controller;
++		reg = <0xe0c00000 0x1000>;
++		#interrupt-cells = <1>;
++	};
++
++	vich: interrupt-controller@e0b00000 {
++		compatible = "arm,pl192-vic";
++		interrupt-controller;
++		reg = <0xe0b00000 0x1000>;
++		#interrupt-cells = <1>;
++	};
++
++	sregs@e4900000 {
++		compatible = "arkmicro,ark-sregs";
++		reg = <0xe4900000 0x1000>;
++
++		clocks {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			xtal32k: xtal32k@32K {
++				#clock-cells = <0>;
++				compatible = "fixed-clock";
++				clock-frequency = <32768>;
++			};
++
++			xtal24mhz: xtal24mhz@24M {
++				#clock-cells = <0>;
++				compatible = "fixed-clock";
++				clock-frequency = <24000000>;
++			};
++
++			clk240mhz: clk240mhz@240M {
++				#clock-cells = <0>;
++				compatible = "fixed-factor-clock";
++				clock-div = <1>;
++				clock-mult = <10>;
++				clocks = <&xtal24mhz>;
++			};
++
++			clk12mhz: clk12mhz@12M {
++				#clock-cells = <0>;
++				compatible = "fixed-factor-clock";
++				clock-div = <2>;
++				clock-mult = <1>;
++				clocks = <&xtal24mhz>;
++			};
++
++			clk6mhz: clk6mhz@6M {
++				#clock-cells = <0>;
++				compatible = "fixed-factor-clock";
++				clock-div = <4>;
++				clock-mult = <1>;
++				clocks = <&xtal24mhz>;
++			};
++
++			cpupll: cpupll {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-pll";
++				clocks = <&clk6mhz>, <&clk12mhz>;
++				reg = <0x150>;
++				reg2 = <0x14C>;
++				offset = <0x0>;
++				mask = <0x1>;
++			};
++
++			syspll: syspll {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-pll";
++				clocks = <&clk6mhz>, <&clk12mhz>;
++				reg = <0x154>;
++				reg2 = <0x14C>;
++				offset = <0x3>;
++				mask = <0x1>;
++			};
++
++			audpll: audpll {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-pll";
++				clocks = <&clk6mhz>, <&clk12mhz>;
++				reg = <0x158>;
++				reg2 = <0x14C>;
++				offset = <0x6>;
++				mask = <0x1>;
++			};
++
++			ddsclk: ddsclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-dds";
++				clocks = <&xtal24mhz>;
++				reg = <0x198>;
++				reg2 = <0x144>;
++			};
++
++			ddrclk: ddrclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&audpll>, <&xtal24mhz>;
++				reg = <0x6c>;
++				index-offset = <18>;
++				index-mask = <0xf>;
++			};
++
++			cpuclk: cpuclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&xtal32k>, <&xtal24mhz>, <&xtal24mhz>;
++				reg = <0x40>;
++				index-offset = <19>;
++				index-mask = <0x7>;
++				div-offset = <22>;
++				div-mask = <0x7>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++			};
++
++			axiclk: axiclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&xtal32k>, <&xtal24mhz>;
++				reg = <0x40>;
++				index-offset = <9>;
++				index-mask = <0xf>;
++				div-offset = <13>;
++				div-mask = <0x7>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++			};
++
++			ahbclk: ahbclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&xtal32k>, <&xtal24mhz>;
++				reg = <0x40>;
++				index-offset = <2>;
++				index-mask = <0xf>;
++				div-offset = <6>;
++				div-mask = <0x7>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++			};
++
++			pclk: pclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&ahbclk>;
++				reg = <0x40>;
++				div-offset = <0>;
++				div-mask = <0x3>;
++				div-mode = <ARK_CLK_DIVMODE_EXPONENT>;
++			};
++
++			uart4clk: uart4clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&xtal24mhz>, <&syspll>;
++				reg = <0x6c>;
++				index-offset = <12>;
++				index-mask = <0x1>;
++				index-value = <0>;
++				div-offset = <8>;
++				div-mask = <0xf>;
++				div-value = <0>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++				enable-reg = <0x48 0x50>;
++				enable-offset = <9 9>;
++			};
++
++			uart5clk: uart5clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&xtal24mhz>, <&syspll>;
++				reg = <0x6c>;
++				index-offset = <17>;
++				index-mask = <0x1>;
++				index-value = <0>;
++				div-offset = <13>;
++				div-mask = <0xf>;
++				div-value = <0>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++				enable-reg = <0x48 0x50>;
++				enable-offset = <10 10>;
++			};
++
++			gpuclk: gpuclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&clk240mhz>, <&xtal24mhz>;
++				reg = <0x17c>;
++				index-offset = <8>;
++				index-mask = <0xf>;
++				index-value = <1>;
++				div-offset = <12>;
++				div-mask = <0x7>;
++				div-mode = <ARK_CLK_DIVMODE_NOZERO>;
++			};
++
++			gpiodebounceclk: gpiodebounceclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&xtal32k>, <&xtal24mhz>;
++				reg = <0x60>;
++				index-offset = <0>;
++				index-mask = <0x1>;
++				index-value = <1>;
++			};
++
++			lcdclk: lcdclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&ddsclk>, <&xtal24mhz>;
++				reg = <0x54>;
++				index-offset = <7>;
++				index-mask = <0xf>;
++				index-value = <1>;
++				div-offset = <19>;
++				div-mask = <0xf>;
++				/* 2026-08-08: div-value deliberately NOT set (was <1>).
++				 * ark_sys_clk_init() (drivers/clk/arkmicro/clk-sys.c,
++				 * CLK_OF_DECLARE, runs during time_init() -- long before
++				 * any platform driver, including this LCD clock's own
++				 * consumer, ever probes) force-writes div-value into
++				 * this exact register (SYS_BASE+0x54, the same one
++				 * U-Boot's own rSYS_LCD_CLK_CFG writes) whenever it's
++				 * present, unconditionally overwriting whatever's
++				 * already there. U-Boot configures the real divider
++				 * here to 11 (board/arkmicro/ark1668_limcet_p305/
++				 * ark1668_display_cfg.c's SCREEN_QUN700 panel entry,
++				 * clk_div1=11) to get the correct ~30MHz pixel clock
++				 * for this 800x480 panel -- div-value=<1> stomped that
++				 * down to 1 (~330MHz, straight off syspll, no
++				 * division) during Linux's own very early boot, WHILE
++				 * OSD1 was still actively displaying U-Boot's bootlogo
++				 * (fdb7660f7) -- a real, hardware-confirmed cause of
++				 * on-screen corruption/resync during kernel boot,
++				 * happening well before ark1668_lcdfb.c's own
++				 * clk_set_rate() call (which corrects the divider back
++				 * to 11) ever gets a chance to run. Omitting div-value
++				 * makes ark_sys_clk_init() take its read-back branch
++				 * instead (clk-sys.c: reads the live register into its
++				 * software model rather than writing a hardcoded
++				 * value), leaving U-Boot's already-correct divider
++				 * completely untouched -- matches stock's real kernel,
++				 * confirmed via disassembly to never reprogram this
++				 * clock at all and just trust U-Boot. index-value=<1>
++				 * is left as-is: it matches U-Boot's own clk_source
++				 * (SCREEN_CLKSEL_SYSPLL=1), so forcing it is harmless. */
++				clk-can-change;
++				enable-reg = <0x44 0x4c 0x50>;
++				enable-offset = <8 1 4>;
++			};
++
++			mfcclk: mfcclk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&clk240mhz>, <&xtal24mhz>;
++				reg = <0x64>;
++				index-offset = <16>;
++				index-mask = <0xf>;
++				index-value = <1>;
++				div-offset = <20>;
++				div-mask = <0x7>;
++				div-value = <2>;
++				enable-reg = <0x44 0x4c 0x50>;
++				enable-offset = <9 3 22>;
++			};
++
++			rtc_clk: rtc-clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&xtal32k>;
++				reg = <0x48>;
++				enable-reg = <0x48>;
++				enable-offset = <6>;
++			};
++
++			spi_clk: spi-clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&cpupll>, <&syspll>, <&ddsclk>, <&xtal24mhz>;
++				reg = <0x60>;
++				index-offset = <20>;
++				index-mask = <0xf>;
++				index-value = <1>;
++				div-offset = <16>;
++				div-mask = <0xf>;
++				div-value = <2>;
++				div-mode = <ARK_CLK_DIVMODE_PONEDOUBLE>;
++				enable-reg = <0x48 0x50>;
++				enable-offset = <4 13>;
++			};
++
++			i2s_dac_clk: i2s-dac-clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&clk240mhz>, <&audpll>;
++				reg = <0x6c>;
++				index-offset = <2>;
++				index-mask = <1>;
++				index-value = <0>;
++				enable-reg = <0x48 0x50 0x50>;
++				enable-offset = <1 14 15>;
++			};
++
++			i2s_adc_clk: i2s-adc-clk {
++				#clock-cells = <0>;
++				compatible = "arkmiro,ark-clk-sys";
++				clocks = <&clk240mhz>, <&audpll>;
++				reg = <0x6c>;
++				index-offset = <0>;
++				index-mask = <1>;
++				index-value = <0>;
++				enable-reg = <0x48 0x4c 0x4c>;
++				enable-offset = <17 21 22>;
++			};
++		};
++	};
++
++	ahb {
++		compatible = "simple-bus";
++		#address-cells = <1>;
++		#size-cells = <1>;
++		ranges;
++
++		pinctrl0: pinctrl@e4900000 {
++			compatible = "arkmicro,ark1668-pinctrl";
++			reg = <0xe4900000 0x1000>;
++		};
++
++		gpio0: gpio@e4600000 {
++			compatible = "arkmicro,ark-gpio";
++			reg = <0xe4600000 0x20>;
++			interrupt-parent = <&vicl>;
++			interrupts = <1>;
++			#gpio-cells = <2>;
++			gpio-controller;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			clocks = <&gpiodebounceclk>;
++			gpio-ranges = <&pinctrl0 6 6 2>, <&pinctrl0 10 10 22>;
++		};
++
++		gpio1: gpio@e4600020 {
++			compatible = "arkmicro,ark-gpio";
++			reg = <0xe4600020 0x20>;
++			interrupt-parent = <&vicl>;
++			interrupts = <1>;
++			#gpio-cells = <2>;
++			gpio-controller;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			gpio-ranges = <&pinctrl0 0 32 32>;
++		};
++
++		gpio2: gpio@e4600040 {
++			compatible = "arkmicro,ark-gpio";
++			reg = <0xe4600040 0x20>;
++			interrupt-parent = <&vicl>;
++			interrupts = <1>;
++			#gpio-cells = <2>;
++			gpio-controller;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			gpio-ranges = <&pinctrl0 0 64 32>;
++		};
++
++		gpio3: gpio@e4600060 {
++			compatible = "arkmicro,ark-gpio";
++			reg = <0xe4600060 0x20>;
++			interrupt-parent = <&vicl>;
++			interrupts = <1>;
++			#gpio-cells = <2>;
++			gpio-controller;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			gpio-ranges = <&pinctrl0 0 96 32>;
++		};
++
++		pwm0: pwm@e4d00000 {
++			compatible = "arkmicro,ark-pwm";
++			reg = <0xe4d00000 0x100>;
++			#pwm-cells = <2>;
++			clocks = <&xtal24mhz>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_pwm1 &pinctrl_pwm2 &pinctrl_pwm3>;
++		};
++
++		nfc: nand@ec000000 {
++			compatible = "arkmicro,ark-nand";
++			reg = <0xec000000 0x1000>;
++			max-chips = <1>;
++			interrupt-parent = <&vicl>;
++			interrupts = <16>;
++			nand-bus-width = <8>;
++			nand-ecc-mode = "hw_syndrome";
++			nand-on-flash-bbt;
++		};
++
++		dwdma0: dma@e0000000 {
++			compatible = "arkmicro,ark-dma";
++			reg = <0xe0000000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <0>;
++			dma-channels = <8>;
++			dma-masters = <2>;
++			chan_allocation_order = <1>;
++			/* 2026-08-05 AA audio-stutter investigation: was <1>
++			 * (CHAN_PRIORITY_DESCENDING, dwc->priority = channel
++			 * index). Combined with chan_allocation_order=1 handing
++			 * out channels highest-index-first, mmc1 (eMMC -- probes
++			 * before i2s_dac, confirmed via boot log timestamps) won
++			 * the highest channel index and therefore the highest
++			 * DMA bus-arbitration priority in the whole system --
++			 * ahead of audio. Stock's own 3.4 kernel had this same
++			 * config (verified against docs/logs/archived/dmesg live
++			 * device kernel 3.4 dmeg_260715.txt and this repo's first
++			 * commit) but never hit the contention because its audio
++			 * driver didn't use this cyclic-DMA/dmaengine_pcm path.
++			 * <0> (CHAN_PRIORITY_ASCENDING, dwc->priority =
++			 * nr_channels-i-1) inverts the mapping so eMMC's
++			 * high channel index maps to the *lowest* priority and
++			 * audio ends up above it -- see
++			 * docs/AUDIO_SUBSYSTEM_INVESTIGATION.md. */
++			chan_priority = <0>;
++			block_size = <0xfff>;
++			data-width = <4 4>;
++			/* multi-block = <1 1 1 1 1 1 1 1>; */
++			clocks = <&ahbclk>;
++			clock-names = "hclk";
++			#dma-cells = <3>;
++		};
++
++		uart0: uart@e4200000 {
++			compatible = "arkmicro,ark-uart";
++			reg = <0xe4200000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <20>;
++			current-speed = <115200>;
++			clocks = <&xtal24mhz>;
++			//dmas = <&dwdma0 6 1 0>, <&dwdma0 7 0 1>;
++			//dma-names = "rx", "tx";
++			//pinctrl-names = "default";
++			//pinctrl-0 = <&pinctrl_uart0>;
++		};
++
++		uart1: uart@e4e00000 {
++			compatible = "arkmicro,ark-uart";
++			reg = <0xe4e00000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <21>;
++			current-speed = <115200>;
++			clocks = <&xtal24mhz>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_uart1>;
++		};
++
++		uart2: uart@e8000000 {
++			compatible = "arkmicro,ark-uart";
++			reg = <0xe8000000 0x1000>;
++			interrupt-parent = <&vich>;
++			interrupts = <12>;
++			current-speed = <115200>;
++			clocks = <&xtal24mhz>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_uart2>;
++		};
++
++		uart3: uart@e8100000 {
++			compatible = "arkmicro,ark-uart";
++			reg = <0xe8100000 0x1000>;
++			interrupt-parent = <&vich>;
++			interrupts = <13>;
++			current-speed = <115200>;
++			clocks = <&xtal24mhz>;
++			//dmas = <&dwdma0 21 1 0>, <&dwdma0 22 0 1>;
++			//dma-names = "rx", "tx";
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_uart3>;
++		};
++
++		uart4: serial@e4f00000 {
++			compatible = "arkmicro,ark-hsuart";
++			reg = <0xe4f00000 0x4000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <22>;
++			clocks = <&uart4clk>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_uart4>;
++		};
++
++		uart5: serial@e4800000 {
++			compatible = "arkmicro,ark-hsuart";
++			reg = <0xe4800000 0x4000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <28>;
++			clocks = <&uart5clk>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_uart5>;
++		};
++
++		timer: timer@e4a00000 {
++			compatible = "arkmicro,ark-timer";
++			reg = <0xe4a00000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <7>;
++			clocks = <&pclk>;
++		};
++
++		watchdog: watchdog@e4b00000 {
++			compatible = "arkmicro,ark-wdt";
++			reg = <0xe4b00000 0x20>;
++			interrupt-parent = <&vicl>;
++			interrupts = <3>;
++			clocks = <&pclk>;
++		};
++
++		rtc: rtc@40406000 {
++			compatible = "arkmicro,ark-rtc";
++			reg = <0xe4c00000 0x100>;
++			interrupt-parent = <&vicl>;
++			interrupts = <23>;
++			clocks = <&rtc_clk>;
++		};
++
++		mmc0: mmc@ec400000 {
++			compatible = "snps,dw-mshc";
++			#address-cells = <1>;
++			#size-cells = <0>;
++			reg = <0xec400000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <26>;
++			fifo-depth = <32>;
++			//dmas = <&dwdma0 8 1 0>;
++			//dma-names = "rx-tx";
++			clocks = <&xtal24mhz>;
++			clock-names = "ciu";
++		};
++
++		mmc1: mmc@ec800000 {
++			compatible = "snps,dw-mshc";
++			#address-cells = <1>;
++			#size-cells = <0>;
++			reg = <0xec800000 0x1000>;
++			interrupt-parent = <&vich>;
++			interrupts = <6>;
++			fifo-depth = <32>;
++			dmas = <&dwdma0 9 1 0>;
++			dma-names = "rx-tx";
++			clocks = <&xtal24mhz>;
++			clock-names = "ciu";
++		};
++
++        usb1_phy: usb0-phy {
++            compatible = "usb-nop-xceiv";
++            #phy-cells = <0>;
++            status = "disabled";
++        };
++
++        usb0_phy: usb1-phy {
++            compatible = "usb-nop-xceiv";
++            #phy-cells = <0>;
++            status = "disabled";
++        };
++
++        usb0: usb@E0100000{
++            compatible = "arkmicro,ark-musb";
++            status = "disabled";
++            reg = <0xE0100000 0x1000    /* usb0 base address */
++                    0xE4900000 0x1000>; /* ahb sys base address */
++            reg-names = "system", "control";
++			interrupt-parent = <&vicl>;
++            interrupts = <14>, <13>; /* <usb0 int>, <usb0_dma_int> */
++            interrupt-names = "mc", "dma";
++            /* Back to "otg" here (2026-07-27) so this, the board's single
++             * external-facing USB port, keeps real OTG/gadget capability
++             * for wired CarPlay on the normal bootmmc (real vehicle) boot
++             * path. "host" (see linux-arkmicro 83ab185e6, 9fa92d4b1,
++             * docs/WIRELESS_AND_INIT.md sec 7) skipped several seconds of
++             * ID-pin negotiation retries at boot, but permanently disabled
++             * wired CarPlay -- musb_core never calls musb_gadget_setup()
++             * for a "host"-mode port, so there's no runtime sysfs toggle
++             * back. Ported that speed-up to the one boot path that
++             * actually wants it instead: U-Boot's bootusb command now
++             * `fdt set`s this property to "host" in the in-RAM DTB right
++             * before bootz, only for that USB-stick test-boot path (where
++             * a wired CarPlay cable is never in the picture -- see
++             * ark1668_boot_cmds.c). bootmmc/bootsd get this DTS default
++             * ("otg") unchanged. */
++            dr_mode = "otg";
++            multipoint = <1>;
++            num-eps = <6>;
++            ram-bits = <12>;
++            //power = <500>;
++            phys = <&usb0_phy>;
++            gpio-id = <76>;
++            gpio-pwr = <126>;
++            sys-softrest-regoffset = <0x74>;
++            usb-softrest-bitoffset = <5>;
++            //dma = <1>;  /* 0:false; 1:true */
++            //dma_channels = <2>; /* dma ch nums */
++        };
++
++        usb1: usb@E0400000{
++            compatible = "arkmicro,ark-musb";
++            status = "disabled";
++            reg = <0xE0400000 0x1000    /*  usb1 base address */
++                    0xE4900000 0x1000>; /* ahb sys base address */
++            reg-names = "system", "control";
++			interrupt-parent = <&vich>;
++            interrupts = <8>, <7>; /* <usb1 int>, <usb1_dma_int> */
++            interrupt-names = "mc", "dma";
++            /* usb1 changed "otg" -> "host" (2026-07-30). This controller
++             * has NO external connector on this board -- it only ever
++             * talks to the onboard RTL8811CU WiFi chip, confirmed across
++             * every available boot log (never any external device).
++             * usb0 is the board's only external-facing connector (see
++             * its own dr_mode comment above).
++             *
++             * Real reason for this change, not just the dead-weight OTG
++             * negotiation delay: with usb1 also "otg", it was WINNING
++             * the kernel's gadget-UDC race against usb0 for the g_ncm
++             * driver. usb_gadget_probe_driver() (drivers/usb/gadget/
++             * udc/core.c) just binds to "the first" UDC with no driver
++             * attached -- g_ncm never sets an explicit udc_name. Direct
++             * evidence from real bootmmc logs (docs/logs/new uboot new
++             * kernel baseline v21_260729.txt, v22_260729.txt): usb0
++             * finishes its own OTG setup at t=0.969s, usb1 doesn't even
++             * start until t=1.316s, yet carplay-ncm0/g_ncm gadget
++             * registration consistently appears right after USB1's
++             * setup line, not usb0's -- meaning the gadget was binding
++             * to usb1, a controller with no external connector at all.
++             * This was the real, previously undiagnosed reason wired
++             * CarPlay (NCM) could never work: not a userspace bug, the
++             * gadget driver was bound to the wrong physical controller
++             * from boot. Locking usb1 to "host" removes it from UDC
++             * contention entirely, so g_ncm has no candidate left except
++             * usb0 -- the only connector that could ever carry it.
++             *
++             * A 2026-07-22 test briefly set this to "host" for an
++             * unrelated diagnostic (ruling out OTG negotiation as the
++             * cause of a CRLF-inittab boot-loop bug, unrelated to USB)
++             * and was reverted back to "otg" afterward since that
++             * specific bug wasn't USB-related -- this change is
++             * independent of that and driven by the UDC-race finding
++             * above, not a re-run of that old diagnostic. */
++            dr_mode = "host";
++            multipoint = <1>;
++            num-eps = <6>;
++            ram-bits = <12>;
++            //power = <500>;
++            phys = <&usb1_phy>;
++            gpio-id = <1>;
++            gpio-pwr = <117>;
++            sys-softrest-regoffset = <0x78>;
++            usb-softrest-bitoffset = <6>;
++            //dma = <1>;  /* 0:false; 1:true */
++            //dma_channels = <2>; /* dma ch nums */
++        };
++
++		lcdc: lcd@e0500000 {
++			compatible = "arkmicro,ark1668-lcdc";
++			/* Second reg entry is the OSD1 framebuffer carve-out.
++			 * 2026-08-06: moved to 0x0b400000 (10MB) to match
++			 * U-Boot's own bootlogo buffer (BOOTLOGO_SD_ADDR,
++			 * board/arkmicro/ark1668_limcet_p305/
++			 * ark1668_display_cfg.c) exactly -- U-Boot's splash
++			 * buffer IS this driver's real framebuffer now, no
++			 * copy/redraw needed for continuity into kernel boot.
++			 * Was 0xf000000 (240MB), an address nothing else
++			 * actually used -- see docs/DISPLAY_SUBSYSTEM.md's
++			 * documented memory map: OSD1 carveout is
++			 * 0x0B400000-0x0BE00000 (10MB), OSD2's own carveout
++			 * (rLCD_OSD2_ADDR, always live from U-Boot onward)
++			 * starts immediately after at 0x0BE00000 -- 0xa00000
++			 * (10MB) is the largest size that doesn't reach it.
++			 */
++			reg = <0xe0500000 0x1000
++					0x0b400000 0xa00000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <9>;
++			clocks = <&lcdclk>;
++			clock-names = "lcdc_clk";
++		};
++
++		itu656in@e0800000 {
++			compatible = "arkmicro,ark1668-itu656";
++			reg = <0xe0800000 0x1000
++				   0xe4900000 0x1000
++				   0xe0d00000 0x1000
++				   0xe0500000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <12>, <31>;
++			channel = <1>;
++			mirror = <0>;
++		};
++		
++		/*itu656in@e0800000 {
++                        compatible = "arkmicro,ark1668-vin";
++                        reg = <0xe0800000 0x1000
++                                   0xe4900000 0x1000
++                                   0xe0d00000 0x1000
++                                   0xe0500000 0x1000>;
++                        interrupt-parent = <&vicl>;
++                        interrupts = <12>, <31>;
++                        channel = <1>;
++                        mirror = <0>;
++
++                        port{
++                        ark656: endpoint@1{
++                                remote-endpoint = <&ark7116>;
++                                };
++                        };
++
++                };*/
++
++
++		gpu: gpu@e0f00000 {
++			compatible = "arkmicro,vivante-hal";
++			reg = <0xe0f00000 0x1000>;
++			interrupt-parent = <&vich>;
++			interrupts = <0>;
++			clocks = <&gpuclk>;
++			status = "disabled";
++		};
++
++		jpeg: jpeg@e0200000 {
++			compatible = "arkmicro,ark-jpeg";
++			reg = <0xe0200000 0x1000
++				   0xfc00000 0x200000
++				   0xe0700000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <10 30>;
++		};
++
++		vdec0: vdec@e0900000 {
++			compatible = "on2,ark-vdec";
++			status = "disabled";
++			reg = <0xe0900000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <24>;
++			clocks = <&mfcclk>;
++			clock-names = "vdec_clk";
++		};
++
++		i2s_dac: i2s-dac@e4000000 {
++			compatible = "arkmicro,ark1668-i2s";
++			reg = <0xe4000000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <6>;
++			nco-reg = <0xe4900174>;
++			dmas = <&dwdma0 0 1 0>, <&dwdma0 1 0 1>;
++			dma-names = "rx", "tx";
++			clocks = <&i2s_dac_clk>;
++			#sound-dai-cells = <0>;
++		};
++
++		i2s_adc: i2s-adc@e8200000 {
++			compatible = "arkmicro,ark1668-i2s";
++			reg = <0xe8200000 0x1000>;
++			external-i2s;
++			interrupt-parent = <&vich>;
++			interrupts = <9>;
++			nco-reg = <0xe4900178>;
++			dmas = <&dwdma0 23 1 0>, <&dwdma0 24 0 1>;
++			dma-names = "rx", "tx";
++			clocks = <&i2s_adc_clk>;
++			pinctrl-0 = <&pinctrl_i2sadc_sync &pinctrl_i2sadc_sadata
++						 &pinctrl_i2sadc_bclk &pinctrl_i2sadc_mclk
++						 &pinctrl_i2sadc_sadata_in>;
++			pinctrl-names = "default";
++			#sound-dai-cells = <0>;
++		};
++
++		sddac: sddac@e4000000 {
++			compatible = "arkmicro,ark1668-sddac";
++			reg = <0xe4000000 0x1000>;
++			left-volume = <112>;
++			right-volume = <112>;
++			#sound-dai-cells = <0>;
++		};
++
++		sdadc: sdadc@0 {
++			compatible = "arkmicro,ark1668-sdadc";
++			#sound-dai-cells = <0>;
++		};
++
++		i2c0: i2c@e4300000 {
++			#address-cells = <1>;
++			#size-cells = <0>;
++			compatible = "snps,designware-i2c";
++			reg = <0xe4300000 0x1000>;
++			interrupt-parent = <&vicl>;
++			interrupts = <17>;
++			pinctrl-names = "default";
++			pinctrl-0 = <&pinctrl_i2c0>;
++			clocks = <&pclk>;
++		};
++	};
++};
+diff --git a/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts b/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
+new file mode 100644
+index 000000000..678a90d2f
+--- /dev/null
++++ b/arch/arm/boot/dts/arkmicro/ark1668_limcet_p305.dts
+@@ -0,0 +1,373 @@
++// SPDX-License-Identifier: GPL-2.0
++/dts-v1/;
++#include "ark1668.dtsi"
++#include "ark1668-pinctrl.dtsi"
++#include <dt-bindings/gpio/gpio.h>
++
++/ {
++	model = "Limcet P305/P306 Dashboard Head Unit";
++	compatible = "arkmicro,ark1668-limcet", "arkmicro,ark1668";
++
++	memory {
++		reg = <0x0 0x8000000>; // 128MB RAM
++	};
++
++	// Reversing signal detection -- NOT a SoC GPIO on this product, and
++	// the carback node above (removed 2026-07-17) never should have had
++	// one. docs/HARDWARE_AND_SOC_REFERENCE.md §7 traced this to ground:
++	// the real kernel's `carback` platform_device has an all-zero
++	// platform_data struct (no GPIO baked in), and MsnCoreApp's active
++	// MCU adapter for this product (MCUAdapter_BoxP300, McuType=6) never
++	// touches GPIOOperater for it -- reverse-gear detection happens
++	// entirely on the companion STM32F105 MCU (wired directly to the
++	// vehicle's reverse-light circuit, confirmed by physical board
++	// inspection too), which just sends a `backcar enable/disable`
++	// command to the SoC over the existing HS-UART link (ttyHS0). Its former detect-gpios (&gpio0 5) was
++	// pinctrl pin 5 = LCD r3 on real hardware -- a silent conflict with
++	// the display, for a GPIO that was never real in the first place.
++
++	// ARK1680 on-SoC resistive ADC touchscreen — this is the touch path
++	// this unit's stock firmware actually selects (see
++	// docs/boot_experiment_log.md "ROOT CAUSE FOUND" and
++	// docs/ARK1680_TS_REVERSE_ENGINEERING.md), not the GT911 node below.
++	tsc: tsc@e4500000 {
++		compatible = "arkmicro,ark1680-ts";
++		reg = <0xe4500000 0x40>;
++		interrupt-parent = <&vicl>;
++		interrupts = <4>;
++	};
++
++	// Bit-banged I2C Bus 0 (Analog I2C)
++	i2c-gpio-0 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		compatible = "i2c-gpio";
++		/* GPIO_OPEN_DRAIN silences boot-time "enforced open drain
++		 * please flag it properly in DT" -- the GPIO core already
++		 * forces open-drain mode here (correct, required for a
++		 * shared I2C bus), just wasn't declared in DT. */
++		gpios = <&gpio0 3 GPIO_OPEN_DRAIN	/* SDA (GPIO 3) */
++			 &gpio0 2 GPIO_OPEN_DRAIN	/* SCL (GPIO 2) */
++		>;
++		// delay-us=6 (~83KHz) -> 2 (~250KHz, clk freq = 500/delay KHz --
++		// matches arkn141-dongle.dts/ark1668e_fpga.dts, the value most
++		// other ArkMicro boards use for this bus type; our old <6> looks
++		// copied from ark168.dts/ark1668e_devb_dashboard.dts during
++		// reconstruction rather than derived from this board's real
++		// firmware). This bus's SCL/SDA (GPIO2/3) are the same physical
++		// pads as LCD r0/r1 (see docs/DISPLAY_SUBSYSTEM.md's
++		// I2C_GPIO0_LCD_PIN_CONFLICT section and
++		// docs/LCD_PIN_CONFLICT_TEST_PROCEDURE.md) -- a faster clock
++		// means each transaction (and each retry) occupies less real
++		// time, so fewer LCD scanlines get corrupted per attempt.
++		i2c-gpio,delay-us = <2>;
++		i2c-gpio,scl-output-only;
++
++		// Richwave RN6752 AHD Camera Decoder
++		dvr_rn6752: dvr_rn6752@2c {
++			compatible = "arkmicro,ark1668_rn6752";
++			reg = <0x2c>;
++			reset-gpio = <&gpio0 0 0>;
++			carback-config = <1>;
++		};
++
++		// Goodix GT911 Touchscreen Controller -- disabled (2026-07-17).
++		// This unit's real touch path is the ARK1680 on-SoC resistive
++		// controller (tsc@e4500000 above), not this node -- already
++		// documented there. A full pin audit against real stock
++		// hardware confirmed it further: every one of this node's four
++		// GPIO/pin assignments lands on a pin something else genuinely
++		// owns on real hardware -- irq-gpios (&gpio0 4) is pinctrl pin
++		// 4 = LCD r2, reset-gpios (&gpio2 16) is pinctrl pin 80 =
++		// pwm-2, and its I2C bus (i2c-gpio-0 below) sits on LCD r0/r1.
++		// Not "slightly wrong wiring" -- a node with zero legitimate
++		// pins on this board, almost certainly carried over unmodified
++		// from a different board variant. Left in place but disabled
++		// rather than deleted, in case pins are ever confirmed for a
++		// real capacitive-touch variant of this board.
++		gt911: touchscreen@5d {
++			compatible = "goodix,gt911";
++			reg = <0x5d>;
++			interrupt-parent = <&gpio0>;
++			interrupts = <4 IRQ_TYPE_EDGE_FALLING>;
++			irq-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
++			reset-gpios = <&gpio2 16 GPIO_ACTIVE_HIGH>;
++			touchscreen-inverted-x;
++			status = "disabled";
++		};
++
++	};
++
++	// Bit-banged I2C Bus 1
++	i2c-gpio-1 {
++		#address-cells = <1>;
++		#size-cells = <0>;
++		compatible = "i2c-gpio";
++		/* 2026-08-09: DISABLED. This bus's SDA (GPIO 9) is the same
++		 * physical pad as LCD r7 -- the R channel's MSB, per this
++		 * node's own comments below the dominant, "dramatic,
++		 * value-dependent" contributor to the i2c-gpio/LCD pin-share
++		 * corruption (docs/DISPLAY_SUBSYSTEM.md's
++		 * I2C_GPIO0_LCD_PIN_CONFLICT section). Unlike i2c-gpio-0
++		 * (rn6752, genuinely needed for the reversing camera, and
++		 * only a minor r0/r1 impact per those docs), this bus exists
++		 * solely for the BD37033 sound processor -- whose own
++		 * address-correction fix (0x41->0x40, node since removed)
++		 * was explicitly never hardware-retested, so
++		 * there's no confirmed working functionality being traded
++		 * away here. i2c-gpio's own bus driver claims (and, per
++		 * pinctrl-ark.c's ark_gpio_disable_free() being a no-op,
++		 * permanently holds) the pinmux for its SDA/SCL GPIOs the
++		 * moment it probes, regardless of whether any child device
++		 * ever actually communicates -- so disabling only the
++		 * drv_bd37033 child node (now removed) would NOT have stopped this
++		 * bus itself from still stealing the pin at boot; the whole
++		 * i2c-gpio-1 node needs to stay disabled to actually prevent
++		 * the gpio_request() that causes the theft. This removes r7
++		 * corruption entirely, for the system's whole runtime, not
++		 * just the boot window the reclaim-delay fix (845f2d201)
++		 * already shrank. If BD37033 control is ever needed, revisit
++		 * this alongside actually testing the address fix. */
++		status = "disabled";
++		/* GPIO_OPEN_DRAIN, same reasoning as i2c-gpio-0 above. */
++		gpios = <&gpio0 9 GPIO_OPEN_DRAIN	/* SDA (GPIO 9) */
++			 &gpio3 25 GPIO_OPEN_DRAIN	/* SCL (GPIO 121) */
++		>;
++		// delay-us=6 -> 2, same reasoning as i2c-gpio-0 above. This
++		// bus's SDA (GPIO 9) is the same physical pad as LCD r7 --
++		// the higher-impact conflict if r7 is the R channel's MSB
++		// rather than r0/r1's two LSBs. See
++		// docs/LCD_PIN_CONFLICT_TEST_PROCEDURE.md.
++		i2c-gpio,delay-us = <2>;
++		i2c-gpio,scl-output-only;
++
++		// The BD37033 sound processor isn't described here on purpose. The
++		// microcontroller drives it, on its own bus. Reaching for it from
++		// here is what caused the colour fault explained above.
++	};
++
++	// Audio Card configuration
++	sound {
++		compatible = "simple-audio-card";
++		simple-audio-card,format = "i2s";
++		// Matches stock's card name exactly (soc-audio.0 machine driver,
++		// "ASoC machine ARK-SDDAC" in dmesg / "card 0: ARKSDDAC
++		// [ARK-SDDAC]" in aplay -l) -- purely cosmetic/diagnostic parity,
++		// not required for function.
++		simple-audio-card,name = "ARK-SDDAC";
++
++		// DAC/playback link listed FIRST (2026-07-13) so it lands on
++		// PCM device 0, matching /etc/asound.conf's hardcoded
++		// dmix slave "hw:0,0" -- simple-audio-card assigns device
++		// numbers by dai-link order, and with ADC first the playback
++		// device landed on hw:0,1 instead, causing every dmix/softvol
++		// PCM to fail with "unable to open slave" at MsnCoreApp
++		// startup (see docs/AUDIO_SUBSYSTEM_INVESTIGATION.md). Only
++		// the DTS order changed here; asound.conf is untouched
++		// (shared with stock, which the reg errors elsewhere suggest
++		// expects device 0 to be playback).
++		simple-audio-card,dai-link@0 { /* I2S DAC link -- internal SDDAC, stock's real playback path */
++			bitclock-master = <&playback_cpu>;
++			frame-master = <&playback_cpu>;
++			playback_cpu: cpu {
++				sound-dai = <&i2s_dac>;
++			};
++			playback_codec: codec {
++				sound-dai = <&sddac>;
++			};
++		};
++		simple-audio-card,dai-link@1 { /* I2S ADC link */
++			cpu {
++				sound-dai = <&i2s_adc>;
++			};
++			codec {
++				sound-dai = <&sdadc>;
++			};
++		};
++	};
++};
++
++&usb0_phy {
++	compatible = "usb-nop-xceiv";
++	#phy-cells = <0>;
++	status = "okay";
++};
++
++&usb1_phy {
++	compatible = "usb-nop-xceiv";
++	#phy-cells = <0>;
++	status = "okay";
++};
++
++&usb0 {
++	status = "okay";
++};
++
++&usb1 {
++	/* interrupts = <40>, <39> (added 2026-07-16, bundled into an
++	 * unrelated I2S commit with no explanation) was wrong -- vich
++	 * (arch/arm/boot/dts/ark1668.dtsi's interrupt-parent for this node)
++	 * is a single arm,pl192-vic with only 32 lines (#interrupt-cells=1,
++	 * valid range 0-31). 40 and 39 are out of range for that domain.
++	 * 40-32=8 and 39-32=7 exactly match ark1668.dtsi's original values
++	 * for this node -- this override looks like a global/SoC-wide
++	 * interrupt-numbering reference (where vich's lines might be
++	 * documented as a conceptual 32-63) mistakenly used as the raw,
++	 * VIC-local interrupt number this property actually needs. This is
++	 * the direct cause of "musb-ark e0400000.usb: Failed to get irq" /
++	 * "probe of e0400000.usb failed with error -22", seen in every
++	 * single boot log since this override was added -- confirmed the
++	 * onboard WiFi module and the external-facing USB port are on
++	 * separate physical controllers (usb0/usb1), and this is why they
++	 * couldn't work at the same time: usb1 never successfully probed at
++	 * all. Dropping the override restores the known-good base values. */
++	status = "okay";
++};
++
++&uart1 {
++	status = "disabled";
++};
++
++// LCD Framebuffer Configuration
++//
++// pinctrl-0 reverted to the stock full pinctrl_lcd_rgb888 group
++// (2026-07-17). A previous commit (cce2b32e7) swapped this for a custom
++// pinctrl_lcd_prado group that dropped r0, r1, and r7 -- 3 of the 8
++// red-channel pins, including the MSB -- to free GPIO 2/3/9 for
++// i2c-gpio-0/i2c-gpio-1 bit-banging. That justification cited a doc
++// (docs/I2C_GPIO0_LCD_PIN_CONFLICT.md) that was never actually created
++// -- the pin choice was never validated against real board wiring, it
++// was just assumed from the DTS file's first commit onward. Losing the
++// red MSB while green/blue stayed full 8-bit produced visible red
++// banding/overlay on real hardware. Since the framebuffer is still
++// programmed as 32bpp/RGB888 (bits-per-pixel below), the LCD controller
++// was never told to actually run at a reduced depth either -- pins were
++// just silently dropped from pinctrl while the peripheral kept shifting
++// out a full 24-bit-wide signal.
++//
++// This also very likely explains the chronic i2c-gpio-0/i2c-gpio-1
++// unreliability seen throughout this project (Goodix-TS i2c failures,
++// bd37033 i2c_transfer timeouts on every boot) -- those buses share
++// GPIO 2/3/9 with the LCD's red channel, so the LCD controller actively
++// toggling those pins as pixel timing and the kernel bit-banging I2C on
++// them at the same time would corrupt both. The SoC has a real, separate
++// hardware I2C controller (i2c0 @ 0xe4300000, pinctrl_i2c0 on
++// ARK_PBANK_2 pins 6/7, see ark1668-pinctrl.dtsi) that doesn't touch any
++// LCD pin -- moving GT911/RN6752/BD37033 onto it is a promising follow-up
++// but needs an i2c-scan on hardware first to confirm those devices are
++// actually wired to i2c0's pins before committing to it.
++&lcdc {
++	display = <&display0>;
++	pinctrl-names = "default";
++	pinctrl-0 = <&pinctrl_lcd_base &pinctrl_lcd_rgb888>;
++
++	display0: display@0 {
++		interface-type = "TTL";
++		lvds-con = <0x160fd>;
++		bits-per-pixel = <32>;
++		power-control-gpio = <&gpio2 17 GPIO_ACTIVE_HIGH>; /* LCD power enable pin (GPIO 81) */
++		lcd-wiring-mode = "BGR";
++		lcdcon-backlight;
++		pwms = <&pwm0 1 50000>; /* Backlight PWM Channel 1 */
++		pwm-names = "backlight";
++		backlight-value = <20>;
++		backlight-delay = <200>;
++
++		display-timings {
++			native-mode = <&timing0>;
++			timing0: timing0 {
++				/* Was guessed/wrong -- corrected 2026-07-18 to match
++				 * Prado's own real, dumped panel timing exactly:
++				 * firmware_source/prado_reconstructed/mtd4_arkdata/
++				 * arkdata.ini, [LCD_TIMMING]/[LCD_CLOCK] for
++				 * ScreenId=0 (the authoritative Stage-1 timing
++				 * source, see docs/DISPLAY_SUBSYSTEM.md). hfront-porch
++				 * was 210 here vs the real HFP=25 -- 8x too large --
++				 * and every other porch/sync-length value was also
++				 * off by a large margin. Wrong back-porch/sync-length
++				 * shifts where the active video window starts
++				 * relative to the sync pulses, which is exactly what
++				 * produces a visibly offset image. clock-frequency
++				 * corrected to CLKFreq/CLKDIV1 = 330000000/11 =
++				 * 30000000 (was 33000000). Sync polarities
++				 * (hsync-active/vsync-active/de-active) were already
++				 * correct, matching IHS=1/IVS=1/IOE=0 in the same
++				 * arkdata.ini block -- left unchanged. */
++				clock-frequency = <30000000>;
++				hactive = <800>;
++				vactive = <480>;
++				hback-porch = <32>;
++				hfront-porch = <25>;
++				vback-porch = <29>;
++				vfront-porch = <25>;
++				hsync-len = <54>;
++				vsync-len = <16>;
++				hsync-active = <1>;
++				vsync-active = <1>;
++				de-active = <0>;
++				pixelclk-active = <0>;
++			};
++		};
++	};
++};
++
++&vdec0 {
++	status = "okay";
++};
++
++// Don't use bad block tables stored on the flash. Stock does store two (at
++// 0x7fc0000 and 0x7fe0000), but an earlier kernel of ours may have written one
++// with 417 false bad blocks. Each start scans the makers' marks instead, and
++// nothing is written.
++&nfc {
++	/delete-property/ nand-on-flash-bbt;
++};
++
++// SDIO WiFi Controller
++&mmc1 {
++	status = "okay";
++	non-removable;
++	broken-cd;
++};
++
++&gpu {
++	compatible = "arkmicro,vivante-hal", "fsl,imx6q-gpu";
++	reg-names = "iobase_3d";
++	interrupt-names = "irq_3d";
++	clocks = <&gpuclk>, <&gpuclk>, <&gpuclk>, <&gpuclk>, <&gpuclk>, <&gpuclk>;
++	clock-names = "gpu3d_clk", "gpu3d_axi_clk", "gpu3d_shader_clk", "gpu2d_clk", "gpu2d_axi_clk", "openvg_axi_clk";
++	status = "okay";
++};
++
++// DIAGNOSTIC: enabled with no child devices so both this controller and
++// i2c-gpio-0 (which still owns the gt911@5d + dvr_rn6752@2c nodes above) are
++// live simultaneously. Lets a userspace i2c scan on /dev/i2c-* determine,
++// empirically, which physical bus the GT911 actually ACKs on — see
++// docs/boot_experiment_log.md "Systematic I2C bus verification" and
++// tools/i2c-scan/. Do not attach gt911 here until that scan confirms it.
++&i2c0 {
++	status = "okay";
++	clock-frequency = <100000>;
++};
++
++// gpio0's full 0-31 range restored (2026-07-17, reverting an earlier
++// change from later the same day). docs/HARDWARE_AND_SOC_REFERENCE.md's
++// static disassembly of the real stock 3.4 kernel's own board file (zero
++// live-hardware risk, not a guess) confirms pins 2/3 (i2c-gpio-0, RN6752
++// reversing-camera decoder) and pin 9 (i2c-gpio-1 SDA, BD37033 sound amp)
++// are a DELIBERATE, vendor-accepted pin-share with LCD r0/r1/r7 on real
++// hardware -- not a wiring mistake. Stock's own firmware has the exact
++// same rn6752_eq_work-reset retry loop and BD37033 write-timeout log
++// lines seen in every one of this project's own boot logs; those are
++// stock's known, accepted quirk from this sharing, not bugs introduced
++// here. Restricting this range (as briefly tried earlier the same day)
++// would stop RN6752/BD37033 from probing at all -- a real regression
++// versus matching stock, not a fix. What *was* a genuine bug is separate:
++// the old pinctrl_lcd_prado override (removed earlier, see &lcdc below)
++// permanently/statically dropped r0/r1/r7 from the LCD's own pinctrl-0
++// claim, unlike stock which keeps the full RGB888 group continuously
++// claimed and only briefly steals these specific pads for GPIO duty
++// during actual i2c-gpio bit-bang activity.
++&gpio0 {
++	gpio-ranges = <&pinctrl0 0 0 32>;
++};
+diff --git a/arch/arm/mach-arkmicro/Kconfig b/arch/arm/mach-arkmicro/Kconfig
+new file mode 100644
+index 000000000..c6b7b1330
+--- /dev/null
++++ b/arch/arm/mach-arkmicro/Kconfig
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: GPL-2.0-only
++menuconfig ARCH_ARKMICRO
++	bool "Arkmicro SoCs"
++	depends on ARCH_MULTI_V7
++	select ARM_CPU_SUSPEND if PM
++	select GPIOLIB
++	select PINCTRL
++	select SOC_BUS
++
++if ARCH_ARKMICRO
++
++config SOC_ARK1668
++	bool "Arkmicro ark1668"
++	depends on ARCH_MULTI_V7
++	select ARM_VIC
++	select ARKMICRO_TIMER
++	select GENERIC_IRQ_CHIP
++	help
++	  Select this if you are using Arkmicro ark1668 SoC: one Cortex-A5,
++	  a PL310 level 2 cache and two PL192 interrupt controllers.
++
++endif
+diff --git a/arch/arm/mach-arkmicro/Makefile b/arch/arm/mach-arkmicro/Makefile
+new file mode 100644
+index 000000000..533e8b740
+--- /dev/null
++++ b/arch/arm/mach-arkmicro/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_SOC_ARK1668)	+= ark1668.o
+diff --git a/arch/arm/mach-arkmicro/ark1668.c b/arch/arm/mach-arkmicro/ark1668.c
+new file mode 100644
+index 000000000..189f25226
+--- /dev/null
++++ b/arch/arm/mach-arkmicro/ark1668.c
+@@ -0,0 +1,15 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ *  Setup code for arkmicro soc
++ */
++#include <asm/mach/arch.h>
++
++static const char * const ark_board_dt_compat[] = {
++	"arkmicro,ark1668",
++	NULL,
++};
++
++DT_MACHINE_START(ARKMICRO_DT, "Arkmicro arm soc Family")
++	.dt_compat	= ark_board_dt_compat,
++	.l2c_aux_mask	= ~0UL,
++MACHINE_END
+diff --git a/drivers/clk/Makefile b/drivers/clk/Makefile
+index 61ec08404..ab0a06c26 100644
+--- a/drivers/clk/Makefile
++++ b/drivers/clk/Makefile
+@@ -115,6 +115,7 @@ obj-$(CONFIG_COMMON_CLK_XGENE)		+= clk-xgene.o
+ obj-y					+= actions/
+ obj-y					+= analogbits/
+ obj-$(CONFIG_COMMON_CLK_AT91)		+= at91/
++obj-$(CONFIG_ARCH_ARKMICRO)		+= arkmicro/
+ obj-$(CONFIG_ARCH_ARTPEC)		+= axis/
+ obj-$(CONFIG_ARC_PLAT_AXS10X)		+= axs10x/
+ obj-$(CONFIG_CLK_BAIKAL_T1)		+= baikal-t1/
+diff --git a/drivers/clk/arkmicro/Makefile b/drivers/clk/arkmicro/Makefile
+new file mode 100644
+index 000000000..4fd96004e
+--- /dev/null
++++ b/drivers/clk/arkmicro/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++#
++# Makefile for arkmicro specific clk
++#
++
++obj-y += clk-pll.o clk-sys.o
+diff --git a/drivers/clk/arkmicro/clk-ark.h b/drivers/clk/arkmicro/clk-ark.h
+new file mode 100644
+index 000000000..e20d64a6c
+--- /dev/null
++++ b/drivers/clk/arkmicro/clk-ark.h
+@@ -0,0 +1,41 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __CLK_ARK_H
++#define __CLK_ARK_H
++
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++
++#define ARK_PLL_DIV_MASK			0xFF
++#define ARK_PLL_DIV_OFFSET			0
++#define ARK_PLL_NO_MASK				0x3
++#define ARK_PLL_NO_OFFSET			12
++#define ARK_PLL_ENA				(1 << 14)
++
++#define ARK_DDS_DIV_MASK			0x7
++#define ARK_DDS_DIV_OFFSET			10
++#define ARK_DDS_DTOINC_MASK			0x3FFFFF
++#define ARK_DDS_DTOINC_OFFSET			0
++#define ARK_DDS_MUL_MASK			1
++#define ARK_DDS_MUL_OFFSET			2
++#define ARK_DDS_ENA				(1 << 18)
++#define ARK_DDS_MIN_FREQ			200000000
++#define ARK_DDS_MAX_FREQ			300000000
++
++#define ARK_CLK_MAX_ENABLE_NUM			4
++
++struct ark_clk {
++	struct clk_hw hw;
++	void __iomem *reg;
++	void __iomem *reg2;
++	bool can_change;
++	int div;
++	int divmode;
++	int divmask;
++	int divoffset;
++	int enable_num;
++	void __iomem *enable_reg[ARK_CLK_MAX_ENABLE_NUM];
++	int enable_offset[ARK_CLK_MAX_ENABLE_NUM];
++};
++#define to_ark_clk(p) container_of(p, struct ark_clk, hw)
++
++#endif
+diff --git a/drivers/clk/arkmicro/clk-pll.c b/drivers/clk/arkmicro/clk-pll.c
+new file mode 100644
+index 000000000..9c60746ff
+--- /dev/null
++++ b/drivers/clk/arkmicro/clk-pll.c
+@@ -0,0 +1,234 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Arkmicro ark1668 PLL and DDS clocks
++ *
++ * Copyright 2018-2019 Arkmicro, Inc.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++#include <asm/div64.h>
++#include "clk-ark.h"
++
++static int clk_pll_is_enable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 reg;
++
++	reg = readl(clk->reg);
++
++	return !!(reg & ARK_PLL_ENA);
++}
++
++static int clk_pll_enable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 reg;
++
++	reg = readl(clk->reg);
++	reg |= ARK_PLL_ENA;
++	writel(reg, clk->reg);
++
++	return 0;
++}
++
++static unsigned long clk_pll_recalc_rate(struct clk_hw *hwclk,
++					 unsigned long parent_rate)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	unsigned long div, no, reg;
++
++	reg = readl(clk->reg);
++	no = (reg >> ARK_PLL_NO_OFFSET) & ARK_PLL_NO_MASK;
++	div = (reg >> ARK_PLL_DIV_OFFSET) & ARK_PLL_DIV_MASK;
++
++	pr_debug("clk %s rate %lu.\n", clk_hw_get_name(hwclk),
++		 (parent_rate * div) / (1 << no));
++
++	return (parent_rate * div) / (1 << no);
++}
++
++static const struct clk_ops clk_pll_ops = {
++	.is_enabled = clk_pll_is_enable,
++	.enable = clk_pll_enable,
++	.recalc_rate = clk_pll_recalc_rate,
++};
++
++/*
++ * do_div() returns the remainder, not the quotient, so the rates calculated
++ * below are wrong, and the 32-bit products can overflow. This is unchanged
++ * from Linux 4.19. No clock on the ark1668 boards we have selects the DDS as
++ * its parent, so the correct formula could not be checked.
++ */
++static int clk_dds_is_enable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 reg;
++
++	reg = readl(clk->reg2);
++
++	return !!(reg & ARK_DDS_ENA);
++}
++
++static int clk_dds_enable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 reg;
++
++	reg = readl(clk->reg2);
++	reg |= ARK_DDS_ENA;
++	writel(reg, clk->reg2);
++
++	return 0;
++}
++
++static unsigned long clk_dds_recalc_rate(struct clk_hw *hwclk,
++					 unsigned long parent_rate)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 dto_inc, mul, div, reg, reg2;
++	u64 freqm;
++
++	reg = readl(clk->reg);
++	reg2 = readl(clk->reg2);
++
++	div = (reg2 >> ARK_DDS_DIV_OFFSET) & ARK_DDS_DIV_MASK;
++	div = 1 << div;
++	mul = (reg2 >> ARK_DDS_MUL_OFFSET) & ARK_DDS_MUL_MASK;
++	mul = 32 * (1 << mul);
++	dto_inc = (reg >> ARK_DDS_DTOINC_OFFSET) & ARK_DDS_DTOINC_MASK;
++	freqm = parent_rate * dto_inc * mul;
++
++	return do_div(freqm, (1 << 22) * div);
++}
++
++static void clk_dds_calc(unsigned long rate, unsigned long ref_freq, u32 *dto_inc)
++{
++	u64 freqm;
++
++	if (rate < ARK_DDS_MIN_FREQ)
++		rate = ARK_DDS_MIN_FREQ;
++	if (rate > ARK_DDS_MAX_FREQ)
++		rate = ARK_DDS_MAX_FREQ;
++
++	freqm = rate * (1 << 22);
++
++	*dto_inc = do_div(freqm, ref_freq * 32);
++}
++
++static int clk_dds_determine_rate(struct clk_hw *hwclk,
++				  struct clk_rate_request *req)
++{
++	u32 dto_inc;
++	u32 ref_freq = req->best_parent_rate;
++	u64 freqm;
++
++	clk_dds_calc(req->rate, ref_freq, &dto_inc);
++
++	freqm = ref_freq * dto_inc * 32;
++
++	req->rate = do_div(freqm, 1 << 22);
++
++	return 0;
++}
++
++static int clk_dds_set_rate(struct clk_hw *hwclk, unsigned long rate,
++			    unsigned long parent_rate)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	u32 dto_inc, reg, reg2;
++
++	reg = readl(clk->reg);
++	reg2 = readl(clk->reg2);
++
++	reg2 &= ~((ARK_DDS_DIV_MASK << ARK_DDS_DIV_OFFSET) |
++		  (ARK_DDS_MUL_MASK << ARK_DDS_MUL_OFFSET));
++	writel(reg2, clk->reg2);
++
++	clk_dds_calc(rate, parent_rate, &dto_inc);
++
++	reg &= ~(ARK_DDS_DTOINC_MASK << ARK_DDS_DTOINC_OFFSET);
++	reg |= (dto_inc << ARK_DDS_DTOINC_OFFSET);
++	writel(reg, clk->reg);
++
++	return 0;
++}
++
++static const struct clk_ops clk_dds_ops = {
++	.is_enabled = clk_dds_is_enable,
++	.enable = clk_dds_enable,
++	.recalc_rate = clk_dds_recalc_rate,
++	.determine_rate = clk_dds_determine_rate,
++	.set_rate = clk_dds_set_rate,
++};
++
++static void __init ark_clk_init(struct device_node *node, bool is_dds,
++				const struct clk_ops *ops)
++{
++	u32 reg, reg2, offset, mask;
++	struct ark_clk *ark_clk;
++	const char *clk_name = node->name;
++	const char *parent_name;
++	struct clk_init_data init = { };
++	struct device_node *srnp;
++	void __iomem *base;
++	int index = 0;
++
++	if (WARN_ON(of_property_read_u32(node, "reg", &reg)) ||
++	    WARN_ON(of_property_read_u32(node, "reg2", &reg2)))
++		return;
++	if (!is_dds &&
++	    (WARN_ON(of_property_read_u32(node, "offset", &offset)) ||
++	     WARN_ON(of_property_read_u32(node, "mask", &mask))))
++		return;
++
++	ark_clk = kzalloc(sizeof(*ark_clk), GFP_KERNEL);
++	if (WARN_ON(!ark_clk))
++		return;
++
++	/* Map system registers */
++	srnp = of_find_compatible_node(NULL, NULL, "arkmicro,ark-sregs");
++	base = of_iomap(srnp, 0);
++	of_node_put(srnp);
++	BUG_ON(!base);
++
++	of_property_read_string(node, "clock-output-names", &clk_name);
++
++	ark_clk->reg = base + reg;
++	if (is_dds)
++		ark_clk->reg2 = base + reg2;
++	else	/* reg2 says which reference clock the boot loader chose */
++		index = (readl(base + reg2) >> offset) & mask;
++
++	parent_name = of_clk_get_parent_name(node, index);
++	init.name = clk_name;
++	init.ops = ops;
++	init.parent_names = &parent_name;
++	init.num_parents = 1;
++
++	ark_clk->hw.init = &init;
++	if (WARN_ON(clk_hw_register(NULL, &ark_clk->hw))) {
++		iounmap(base);
++		kfree(ark_clk);
++		return;
++	}
++	of_clk_add_hw_provider(node, of_clk_hw_simple_get, &ark_clk->hw);
++}
++
++/* The compatible strings really are spelt "arkmiro" */
++static void __init of_ark_clk_dds_setup(struct device_node *np)
++{
++	ark_clk_init(np, true, &clk_dds_ops);
++}
++CLK_OF_DECLARE(ark_clk_dds, "arkmiro,ark-clk-dds", of_ark_clk_dds_setup);
++
++static void __init of_ark_clk_pll_setup(struct device_node *np)
++{
++	ark_clk_init(np, false, &clk_pll_ops);
++}
++CLK_OF_DECLARE(ark_clk_pll, "arkmiro,ark-clk-pll", of_ark_clk_pll_setup);
+diff --git a/drivers/clk/arkmicro/clk-sys.c b/drivers/clk/arkmicro/clk-sys.c
+new file mode 100644
+index 000000000..085f5cbd3
+--- /dev/null
++++ b/drivers/clk/arkmicro/clk-sys.c
+@@ -0,0 +1,264 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Arkmicro ark1668 system clocks: a source selection, a divider and gates
++ *
++ * Copyright 2018-2019 Arkmicro, Inc.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/log2.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/slab.h>
++#include <dt-bindings/clock/ark-clk.h>
++#include "clk-ark.h"
++
++static inline int get_div(int div, int divmode)
++{
++	switch (divmode) {
++	case ARK_CLK_DIVMODE_NOZERO:
++		div = div ? div : 1;
++		break;
++	case ARK_CLK_DIVMODE_PLUSONE:
++		div = div + 1;
++		break;
++	case ARK_CLK_DIVMODE_DOUBLE:
++		div *= 2;
++		break;
++	case ARK_CLK_DIVMODE_EXPONENT:
++		div = 1 << div;
++		break;
++	case ARK_CLK_DIVMODE_PONEDOUBLE:
++		div = (div + 1) * 2;
++		break;
++	}
++	return div;
++}
++
++static inline int set_div(int div, int divmode)
++{
++	switch (divmode) {
++	case ARK_CLK_DIVMODE_PLUSONE:
++		div = div - 1;
++		break;
++	case ARK_CLK_DIVMODE_DOUBLE:
++		div /= 2;
++		break;
++	case ARK_CLK_DIVMODE_EXPONENT:
++		div = ilog2(div);
++		break;
++	case ARK_CLK_DIVMODE_PONEDOUBLE:
++		div = div / 2 - 1;
++		break;
++	}
++	return div;
++}
++
++static unsigned long clk_sys_recalc_rate(struct clk_hw *hwclk,
++					 unsigned long parent_rate)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++
++	pr_debug("clk %s rate %lu.\n", clk_hw_get_name(hwclk),
++		 parent_rate / clk->div);
++
++	return parent_rate / clk->div;
++}
++
++static int clk_sys_enable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	int i;
++
++	for (i = 0; i < clk->enable_num; i++) {
++		writel(readl(clk->enable_reg[i]) | (1 << clk->enable_offset[i]),
++			clk->enable_reg[i]);
++	}
++
++	return 0;
++}
++
++static void clk_sys_disable(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	int i;
++
++	for (i = 0; i < clk->enable_num; i++) {
++		writel(readl(clk->enable_reg[i]) & ~(1 << clk->enable_offset[i]),
++			clk->enable_reg[i]);
++	}
++}
++
++static int clk_sys_is_enabled(struct clk_hw *hwclk)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	int i, enable = 0;
++
++	for (i = 0; i < clk->enable_num; i++) {
++		enable |= !!(readl(clk->enable_reg[i]) & (1 << clk->enable_offset[i]));
++	}
++
++	return enable;
++}
++
++static int clk_sys_set_rate(struct clk_hw *hwclk, unsigned long rate,
++				    unsigned long parent_rate)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	int div;
++	u32 reg;
++
++	if (clk->can_change) {
++		div = DIV_ROUND_UP(parent_rate, rate);
++		clk->div = div;
++		div = set_div(div, clk->divmode);
++		reg = readl(clk->reg);
++		reg &= ~(clk->divmask << clk->divoffset);
++		reg |= ((div & clk->divmask) << clk->divoffset);
++		writel(reg, clk->reg);
++	}
++
++	return 0;
++}
++
++static int clk_sys_determine_rate(struct clk_hw *hwclk,
++				  struct clk_rate_request *req)
++{
++	struct ark_clk *clk = to_ark_clk(hwclk);
++	int div;
++
++	if (clk->can_change) {
++		div = DIV_ROUND_UP(req->best_parent_rate, req->rate);
++		div = set_div(div, clk->divmode);
++		div = get_div(div, clk->divmode);
++		req->rate = DIV_ROUND_UP(req->best_parent_rate, div);
++	}
++
++	return 0;
++}
++
++static const struct clk_ops clk_sys_ops = {
++	.recalc_rate = clk_sys_recalc_rate,
++	.enable = clk_sys_enable,
++	.disable = clk_sys_disable,
++	.is_enabled = clk_sys_is_enabled,
++	.set_rate = clk_sys_set_rate,
++	.determine_rate = clk_sys_determine_rate,
++};
++
++static void __init ark_sys_clk_init(struct device_node *node,
++				    const struct clk_ops *ops)
++{
++	u32 reg, mask, offset, divmode = 0;
++	void __iomem *reg_base;
++	struct ark_clk *ark_clk;
++	const char *clk_name = node->name;
++	const char *parent_name;
++	struct clk_init_data init = { };
++	struct device_node *srnp;
++	int rc, index = 0, div = 1;
++	const __be32 *enable_list, *enable_offset_list;
++	int enable_size, enable_offset_size;
++	u32 val, inv_reg;
++	int i;
++
++	rc = of_property_read_u32(node, "reg", &reg);
++	if (WARN_ON(rc))
++		return;
++
++	ark_clk = kzalloc(sizeof(*ark_clk), GFP_KERNEL);
++	if (WARN_ON(!ark_clk))
++		return;
++
++	/* Map system registers */
++	srnp = of_find_compatible_node(NULL, NULL, "arkmicro,ark-sregs");
++	reg_base = of_iomap(srnp, 0);
++	of_node_put(srnp);
++	BUG_ON(!reg_base);
++	ark_clk->reg = reg_base + reg;
++	reg = readl(ark_clk->reg);
++
++	of_property_read_string(node, "clock-output-names", &clk_name);
++
++	init.name = clk_name;
++	init.ops = ops;
++
++	if (!of_property_read_u32(node, "index-mask", &mask) &&
++	    !of_property_read_u32(node, "index-offset", &offset)) {
++		if (!of_property_read_u32(node, "index-value", &val)) {
++			index = val;
++			if (val)
++				val = 1 << (val - 1);
++			reg &= ~(mask << offset);
++			reg |= ((val & mask) << offset);
++			writel(reg, ark_clk->reg);
++		} else {
++			index = (reg >> offset) & mask;
++			if (index)
++				index = ilog2(index) + 1;
++		}
++	}
++
++	of_property_read_u32(node, "div-mode", &divmode);
++	if (!of_property_read_u32(node, "div-mask", &mask) &&
++	    !of_property_read_u32(node, "div-offset", &offset)) {
++		ark_clk->divmode = divmode;
++		ark_clk->divmask = mask;
++		ark_clk->divoffset = offset;
++		if (!of_property_read_u32(node, "div-value", &val)) {
++			val = set_div(val, divmode);
++			div = get_div(val, divmode);
++			reg &= ~(mask << offset);
++			reg |= ((val & mask) << offset);
++			writel(reg, ark_clk->reg);
++		} else {
++			div = (reg >> offset) & mask;
++			div = get_div(div, divmode);
++		}
++	}
++	ark_clk->can_change = of_property_read_bool(node, "clk-can-change");
++
++	enable_list = of_get_property(node, "enable-reg", &enable_size);
++	enable_offset_list = of_get_property(node, "enable-offset", &enable_offset_size);
++	if (enable_list && enable_offset_list && enable_size == enable_offset_size) {
++		ark_clk->enable_num = min_t(int, ARK_CLK_MAX_ENABLE_NUM,
++					    enable_size / sizeof(*enable_list));
++		for (i = 0; i < ark_clk->enable_num; i++) {
++			ark_clk->enable_reg[i] = reg_base + be32_to_cpu(*enable_list++);
++			ark_clk->enable_offset[i] = be32_to_cpu(*enable_offset_list++);
++		}
++	}
++
++	if (!of_property_read_u32(node, "inv-reg", &inv_reg) &&
++		!of_property_read_u32(node, "inv-offset", &offset) &&
++		!of_property_read_u32(node, "inv-mask", &mask) &&
++		!of_property_read_u32(node, "inv-value", &val)) {
++		reg = readl(reg_base + inv_reg);
++		reg &= ~(mask << offset);
++		reg |= ((val & mask) << offset);
++		writel(reg, reg_base + inv_reg);
++	}
++
++	parent_name = of_clk_get_parent_name(node, index);
++	init.parent_names = &parent_name;
++	init.num_parents = 1;
++	ark_clk->div = div;
++	ark_clk->hw.init = &init;
++	rc = clk_hw_register(NULL, &ark_clk->hw);
++	if (WARN_ON(rc)) {
++		iounmap(reg_base);
++		kfree(ark_clk);
++		return;
++	}
++	of_clk_add_hw_provider(node, of_clk_hw_simple_get, &ark_clk->hw);
++}
++
++/* The compatible string really is spelt "arkmiro" */
++static void __init of_ark_clk_sys_setup(struct device_node *np)
++{
++	ark_sys_clk_init(np, &clk_sys_ops);
++}
++CLK_OF_DECLARE(ark_clk_sys, "arkmiro,ark-clk-sys", of_ark_clk_sys_setup);
+diff --git a/drivers/clocksource/Kconfig b/drivers/clocksource/Kconfig
+index 1119fbd52..c2e89fc52 100644
+--- a/drivers/clocksource/Kconfig
++++ b/drivers/clocksource/Kconfig
+@@ -748,6 +748,15 @@ config MICROCHIP_PIT64B
+ 	  modes and high resolution. It is used as a clocksource
+ 	  and a clockevent.
+ 
++config ARKMICRO_TIMER
++	bool "Arkmicro timer driver" if COMPILE_TEST
++	depends on ARCH_ARKMICRO
++	depends on GENERIC_CLOCKEVENTS
++	select CLKSRC_MMIO
++	select TIMER_OF
++	help
++	  Enables support for the Arkmicro ark1668 timer.
++
+ config GOLDFISH_TIMER
+ 	bool "Clocksource using goldfish-rtc"
+ 	depends on M68K || COMPILE_TEST
+diff --git a/drivers/clocksource/Makefile b/drivers/clocksource/Makefile
+index ec4452ee9..e72a82704 100644
+--- a/drivers/clocksource/Makefile
++++ b/drivers/clocksource/Makefile
+@@ -89,6 +89,7 @@ obj-$(CONFIG_GX6605S_TIMER)		+= timer-gx6605s.o
+ obj-$(CONFIG_HYPERV_TIMER)		+= hyperv_timer.o
+ obj-$(CONFIG_MICROCHIP_PIT64B)		+= timer-microchip-pit64b.o
+ obj-$(CONFIG_MSC313E_TIMER)		+= timer-msc313e.o
++obj-$(CONFIG_ARKMICRO_TIMER)		+= timer-arkmicro.o
+ obj-$(CONFIG_GOLDFISH_TIMER)		+= timer-goldfish.o
+ obj-$(CONFIG_GXP_TIMER)			+= timer-gxp.o
+ obj-$(CONFIG_CLKSRC_LOONGSON1_PWM)	+= timer-loongson1-pwm.o
+diff --git a/drivers/clocksource/timer-arkmicro.c b/drivers/clocksource/timer-arkmicro.c
+new file mode 100644
+index 000000000..97f428d7e
+--- /dev/null
++++ b/drivers/clocksource/timer-arkmicro.c
+@@ -0,0 +1,203 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Arkmicro ark1668 timer: timer 0 is the clock event device, timer 1 the
++ * free-running clock source.
++ *
++ * Copyright 2018-2019 Arkmicro, Inc.
++ */
++
++#include <linux/clk.h>
++#include <linux/clockchips.h>
++#include <linux/clocksource.h>
++#include <linux/errno.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_irq.h>
++#include <linux/sched_clock.h>
++
++#define TIMER0_BASE		0x00
++#define TIMER1_BASE		0x04
++
++#define TIMER_TCTL		0x00
++#define TIMER_TPRS		0x10
++#define TIMER_TMOD		0x20
++#define TIMER_TCNT		0x30
++#define TIMER_TSTA		0x40
++#define TIMER_CNT_BITS		24
++#define TIMER_CNT_VAL		0xffffff
++
++#define TIMER_CTRL_IE		(1 << 2)
++#define TIMER_CTRL_PERIODIC	(1 << 1)
++#define TIMER_CTRL_ENABLE	(1 << 0)
++
++static void __iomem *sched_clock_base;
++static void __iomem *clkevt_base;
++static unsigned long clkevt_reload;
++
++/* The timer counts down */
++static u64 notrace ark_read(void)
++{
++	return ~readl_relaxed(sched_clock_base + TIMER_TCNT) & TIMER_CNT_VAL;
++}
++
++static int __init ark_clocksource_and_sched_clock_init(void __iomem *base,
++						       const char *name,
++						       struct clk *clk)
++{
++	unsigned long rate;
++	int ret;
++
++	rate = clk_get_rate(clk);
++	if (rate == 0)
++		return -EINVAL;
++
++	/* setup timer 1 as free-running clocksource */
++	writel(0, base + TIMER_TCTL);
++	writel(TIMER_CNT_VAL, base + TIMER_TMOD);
++	writel(TIMER_CTRL_ENABLE | TIMER_CTRL_PERIODIC, base + TIMER_TCTL);
++
++	ret = clocksource_mmio_init(base + TIMER_TCNT, name, rate, 300,
++				    TIMER_CNT_BITS,
++				    clocksource_mmio_readl_down);
++	if (ret)
++		return ret;
++
++	sched_clock_base = base;
++	sched_clock_register(ark_read, TIMER_CNT_BITS, rate);
++
++	return 0;
++}
++
++static irqreturn_t ark_timer_interrupt(int irq, void *dev_id)
++{
++	struct clock_event_device *evt = dev_id;
++	u32 reg;
++
++	/* clear the interrupt */
++	reg = readl(clkevt_base + TIMER_TSTA);
++	reg &= ~1;
++	writel(reg, clkevt_base + TIMER_TSTA);
++
++	evt->event_handler(evt);
++
++	return IRQ_HANDLED;
++}
++
++static int ark_shutdown(struct clock_event_device *evt)
++{
++	writel(0, clkevt_base + TIMER_TCTL);
++
++	return 0;
++}
++
++static int ark_set_periodic(struct clock_event_device *evt)
++{
++	ark_shutdown(evt);
++
++	writel(1 << 1, clkevt_base + TIMER_TSTA);
++	writel(clkevt_reload, clkevt_base + TIMER_TMOD);
++	writel(TIMER_CTRL_IE | TIMER_CTRL_PERIODIC | TIMER_CTRL_ENABLE,
++	       clkevt_base + TIMER_TCTL);
++
++	return 0;
++}
++
++static int ark_set_next_event(unsigned long next,
++			      struct clock_event_device *evt)
++{
++	ark_shutdown(evt);
++
++	writel(1 << 1, clkevt_base + TIMER_TSTA);
++	writel(next, clkevt_base + TIMER_TMOD);
++	writel(TIMER_CTRL_IE | TIMER_CTRL_ENABLE, clkevt_base + TIMER_TCTL);
++
++	return 0;
++}
++
++static struct clock_event_device ark_clockevent = {
++	.features		= CLOCK_EVT_FEAT_PERIODIC |
++				  CLOCK_EVT_FEAT_ONESHOT,
++	.set_state_shutdown	= ark_shutdown,
++	.set_state_periodic	= ark_set_periodic,
++	.set_state_oneshot	= ark_shutdown,
++	.tick_resume		= ark_shutdown,
++	.set_next_event		= ark_set_next_event,
++	.rating			= 300,
++};
++
++static int __init ark_clockevents_init(void __iomem *base, unsigned int irq,
++				       struct clk *clk, const char *name)
++{
++	struct clock_event_device *evt = &ark_clockevent;
++	unsigned long rate;
++	int ret;
++
++	rate = clk_get_rate(clk);
++	if (rate == 0)
++		return -EINVAL;
++
++	clkevt_base = base;
++	clkevt_reload = DIV_ROUND_CLOSEST(rate, HZ);
++	evt->name = name;
++	evt->irq = irq;
++	evt->cpumask = cpu_possible_mask;
++
++	writel(0, base + TIMER_TCTL);
++
++	ret = request_irq(irq, ark_timer_interrupt, IRQF_TIMER | IRQF_IRQPOLL,
++			  "timer", evt);
++	if (ret)
++		return ret;
++
++	clockevents_config_and_register(evt, rate, 0xf, TIMER_CNT_VAL);
++
++	return 0;
++}
++
++static int __init ark_timer_init(struct device_node *np)
++{
++	const char *name = of_get_property(np, "compatible", NULL);
++	void __iomem *base;
++	struct clk *clk;
++	int irq, ret;
++
++	base = of_iomap(np, 0);
++	if (!base)
++		return -ENXIO;
++
++	/* Ensure timers are disabled */
++	writel(0, base + TIMER0_BASE + TIMER_TCTL);
++	writel(0, base + TIMER1_BASE + TIMER_TCTL);
++
++	/* reset clk prescale */
++	writel(0, base + TIMER0_BASE + TIMER_TPRS);
++	writel(0, base + TIMER1_BASE + TIMER_TPRS);
++
++	clk = of_clk_get(np, 0);
++	if (IS_ERR(clk)) {
++		ret = PTR_ERR(clk);
++		goto err;
++	}
++
++	irq = irq_of_parse_and_map(np, 0);
++	if (!irq) {
++		ret = -EINVAL;
++		goto err;
++	}
++
++	ret = ark_clockevents_init(base + TIMER0_BASE, irq, clk, name);
++	if (ret)
++		goto err;
++
++	/* The clock event device keeps using the mapping if this fails */
++	return ark_clocksource_and_sched_clock_init(base + TIMER1_BASE, name,
++						    clk);
++
++err:
++	iounmap(base);
++	return ret;
++}
++TIMER_OF_DECLARE(arkmicro_timer, "arkmicro,ark-timer", ark_timer_init);
+diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig
+index 3b7284938..0f322e1f8 100644
+--- a/drivers/gpio/Kconfig
++++ b/drivers/gpio/Kconfig
+@@ -173,6 +173,15 @@ config GPIO_AMDPT
+ 	  Driver for GPIO functionality on Promontory IOHub.
+ 	  Requires ACPI ASL code to enumerate as a platform device.
+ 
++config GPIO_ARKMICRO
++	bool "Arkmicro GPIO driver"
++	depends on ARCH_ARKMICRO
++	depends on OF_GPIO
++	select GENERIC_IRQ_CHIP
++	select IRQ_DOMAIN
++	help
++	  Say Y here to enable the Arkmicro ark1668 GPIO driver.
++
+ config GPIO_ASPEED
+ 	tristate "Aspeed GPIO support"
+ 	depends on (ARCH_ASPEED || COMPILE_TEST) && OF_GPIO
+diff --git a/drivers/gpio/Makefile b/drivers/gpio/Makefile
+index ec296fa14..6d6c4f1bc 100644
+--- a/drivers/gpio/Makefile
++++ b/drivers/gpio/Makefile
+@@ -38,6 +38,7 @@ obj-$(CONFIG_GPIO_AMD8111)		+= gpio-amd8111.o
+ obj-$(CONFIG_GPIO_AMD_FCH)		+= gpio-amd-fch.o
+ obj-$(CONFIG_GPIO_AMDPT)		+= gpio-amdpt.o
+ obj-$(CONFIG_GPIO_ARIZONA)		+= gpio-arizona.o
++obj-$(CONFIG_GPIO_ARKMICRO)		+= gpio-ark.o
+ obj-$(CONFIG_GPIO_ASPEED)		+= gpio-aspeed.o
+ obj-$(CONFIG_GPIO_ASPEED_SGPIO)		+= gpio-aspeed-sgpio.o
+ obj-$(CONFIG_GPIO_ATH79)		+= gpio-ath79.o
+diff --git a/drivers/gpio/gpio-ark.c b/drivers/gpio/gpio-ark.c
+new file mode 100644
+index 000000000..b31b08f6c
+--- /dev/null
++++ b/drivers/gpio/gpio-ark.c
+@@ -0,0 +1,374 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * arkmicro gpio driver
++ */
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/gpio/driver.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/irq.h>
++#include <linux/irqchip/chained_irq.h>
++#include <linux/irqdomain.h>
++#include <linux/of.h>
++#include <linux/pinctrl/pinconf-generic.h>
++#include <linux/platform_device.h>
++
++#define GPIO_MOD			0x00
++#define	GPIO_RDATA			0x04
++#define GPIO_INTEN			0x08
++#define GPIO_INTLEVEL		0x0C
++#define GPIO_INTGEN			0x10
++#define GPIO_DEBOUNCE_EN	0xA0
++#define GPIO_DEBOUNCE_CNT0	0x80
++
++#define GPIO_INT_LOW_LEV	0
++#define GPIO_INT_HIGH_LEV	1
++
++struct ark_gpio_port {
++	struct list_head node;
++	void __iomem *base;
++	struct clk	*clk;
++	int irq;
++	struct irq_domain *domain;
++	struct gpio_chip gc;
++	struct device *dev;
++	u32 both_edges;
++};
++
++static const struct of_device_id ark_gpio_of_match[] = {
++	{ .compatible = "arkmicro,ark-gpio", },
++	{ /* sentinel */ }
++};
++
++/*
++ * ark gpio has one interrupt *for all* gpio ports. The list is used
++ * to save the references to all ports, so that ark_gpio_irq_handler
++ * can walk through all interrupt status registers.
++ */
++static LIST_HEAD(ark_gpio_ports);
++
++/* Note: This driver assumes 32 GPIOs are handled in one register */
++
++static int ark_gpio_get(struct gpio_chip *gc, unsigned int offset);
++
++static int ark_gpio_irq_set_type(struct irq_data *d, u32 type)
++{
++	struct irq_chip_generic *gc = irq_data_get_irq_chip_data(d);
++	struct ark_gpio_port *port = gc->private;
++	u32 val;
++	u32 gpio_idx = d->hwirq;
++	u32 edge;
++
++	port->both_edges &= ~BIT(gpio_idx);
++	switch (type) {
++	case IRQ_TYPE_EDGE_RISING:
++		edge = GPIO_INT_HIGH_LEV;
++		break;
++	case IRQ_TYPE_EDGE_FALLING:
++		edge = GPIO_INT_LOW_LEV;
++		break;
++	case IRQ_TYPE_EDGE_BOTH:
++		/* wait for the other level; the handler flips it each time */
++		if (ark_gpio_get(&port->gc, gpio_idx))
++			edge = GPIO_INT_LOW_LEV;
++		else
++			edge = GPIO_INT_HIGH_LEV;
++		port->both_edges |= BIT(gpio_idx);
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	val = readl(port->base + GPIO_INTLEVEL);
++	val &= ~BIT(gpio_idx);
++	val |= edge << gpio_idx;
++	writel(val, port->base + GPIO_INTLEVEL);
++
++	return 0;
++}
++
++static void ark_flip_edge(struct ark_gpio_port *port, u32 gpio)
++{
++	u32 val;
++	u32 edge;
++
++	val = readl(port->base + GPIO_INTLEVEL);
++	edge = !(val & BIT(gpio));
++	val &= ~BIT(gpio);
++	writel(val | (edge << gpio), port->base + GPIO_INTLEVEL);
++}
++
++/* ark gpio has one interrupt *for all* gpio ports */
++static void ark_gpio_irq_handler(struct irq_desc *desc)
++{
++	u32 irq_msk, irq_stat;
++	struct ark_gpio_port *port;
++	struct irq_chip *chip = irq_desc_get_chip(desc);
++
++	chained_irq_enter(chip, desc);
++
++	/* walk through all interrupt status registers */
++	list_for_each_entry(port, &ark_gpio_ports, node) {
++		irq_msk = readl(port->base + GPIO_INTEN);
++		if (!irq_msk)
++			continue;
++
++		irq_stat = readl(port->base + GPIO_INTGEN) & irq_msk;
++		if (irq_stat) {
++			/* handle 32 interrupts in one status register */
++			while (irq_stat != 0) {
++				int irqoffset = fls(irq_stat) - 1;
++
++				if (port->both_edges & BIT(irqoffset))
++					ark_flip_edge(port, irqoffset);
++
++				generic_handle_domain_irq(port->domain, irqoffset);
++
++				irq_stat &= ~BIT(irqoffset);
++
++				writel(readl(port->base + GPIO_INTGEN) & ~BIT(irqoffset), port->base + GPIO_INTGEN);
++			}
++		}
++	}
++	chained_irq_exit(chip, desc);
++}
++
++/*
++ * All ports share one interrupt, so any GPIO that has to wake the system
++ * enables wake-up for all of them.
++ */
++static int ark_gpio_irq_set_wake(struct irq_data *d, u32 enable)
++{
++	struct irq_chip_generic *gc = irq_data_get_irq_chip_data(d);
++	struct ark_gpio_port *port = gc->private;
++
++	return irq_set_irq_wake(port->irq, enable);
++}
++
++static int ark_gpio_init_gc(struct ark_gpio_port *port, int irq_base)
++{
++	struct irq_chip_generic *gc;
++	struct irq_chip_type *ct;
++
++	gc = devm_irq_alloc_generic_chip(port->dev, "gpio-ark", 1, irq_base,
++					 port->base, handle_level_irq);
++	if (!gc)
++		return -ENOMEM;
++	gc->private = port;
++
++	ct = gc->chip_types;
++	ct->chip.irq_mask = irq_gc_mask_clr_bit;
++	ct->chip.irq_unmask = irq_gc_mask_set_bit;
++	ct->chip.irq_set_type = ark_gpio_irq_set_type;
++	ct->chip.irq_set_wake = ark_gpio_irq_set_wake;
++	ct->chip.flags = IRQCHIP_MASK_ON_SUSPEND;
++	ct->regs.mask = GPIO_INTEN;
++
++	return devm_irq_setup_generic_chip(port->dev, gc, IRQ_MSK(32),
++					   IRQ_GC_INIT_NESTED_LOCK,
++					   IRQ_NOREQUEST, 0);
++}
++
++static int ark_gpio_to_irq(struct gpio_chip *gc, unsigned int offset)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++
++	return irq_find_mapping(port->domain, offset);
++}
++
++/*
++ * Only GPIO 0-7 have a debounce counter, all of them behind port 0. The
++ * request is in microseconds but the count is worked out as if it were
++ * milliseconds, as in Linux 4.19.
++ */
++static int ark_gpio_set_debounce(struct ark_gpio_port *port, unsigned int offset,
++				    unsigned int debounce_ms)
++{
++	int debounce_count;
++	int gpio;
++	u32 val;
++
++	if (offset < port->gc.ngpio) {
++		gpio = offset + port->gc.base;
++		if (gpio < 0 || gpio > 7)
++			return -EINVAL;
++	} else {
++		return -EINVAL;
++	}
++
++	port->clk = devm_clk_get(port->dev, NULL);
++	if (IS_ERR(port->clk))
++		return PTR_ERR(port->clk);
++
++	debounce_count = clk_get_rate(port->clk) / 1000 * debounce_ms;
++
++	writel(debounce_count, port->base + GPIO_DEBOUNCE_CNT0 + gpio * 4);
++	val = readl(port->base + GPIO_DEBOUNCE_EN);
++	val |= BIT(offset);
++	writel(val, port->base + GPIO_DEBOUNCE_EN);
++
++	return 0;
++}
++
++static int ark_gpio_set_config(struct gpio_chip *gc, unsigned int offset,
++				    unsigned long config)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++
++	switch (pinconf_to_config_param(config)) {
++	case PIN_CONFIG_INPUT_DEBOUNCE:
++		return ark_gpio_set_debounce(port, offset,
++			pinconf_to_config_argument(config));
++	default:
++		break;
++	}
++
++	return -ENOTSUPP;
++}
++
++static int ark_gpio_direction_input(struct gpio_chip *gc, unsigned int offset)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++	u32 val = readl(port->base + GPIO_MOD);
++
++	val |= BIT(offset);
++	writel(val, port->base + GPIO_MOD);
++
++	return 0;
++}
++
++static int ark_gpio_set(struct gpio_chip *gc, unsigned int offset, int value)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++	u32 val = readl(port->base + GPIO_RDATA);
++
++	if (value)
++		val |= BIT(offset);
++	else
++		val &= ~BIT(offset);
++	writel(val, port->base + GPIO_RDATA);
++
++	return 0;
++}
++
++static int ark_gpio_direction_output(struct gpio_chip *gc,
++				     unsigned int offset, int value)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++	u32 val = readl(port->base + GPIO_MOD);
++
++	val &= ~BIT(offset);
++	writel(val, port->base + GPIO_MOD);
++	ark_gpio_set(gc, offset, value);
++
++	return 0;
++}
++
++static int ark_gpio_get(struct gpio_chip *gc, unsigned int offset)
++{
++	struct ark_gpio_port *port = gpiochip_get_data(gc);
++	u32 val = readl(port->base + GPIO_RDATA);
++
++	return !!(val & BIT(offset));
++}
++
++static int ark_gpio_probe(struct platform_device *pdev)
++{
++	struct device_node *np = pdev->dev.of_node;
++	struct ark_gpio_port *port;
++	int irq_base;
++	int ret;
++
++	port = devm_kzalloc(&pdev->dev, sizeof(*port), GFP_KERNEL);
++	if (!port)
++		return -ENOMEM;
++
++	port->dev = &pdev->dev;
++
++	port->base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(port->base))
++		return PTR_ERR(port->base);
++
++	port->irq = platform_get_irq(pdev, 0);
++	if (port->irq < 0)
++		return port->irq;
++
++	/* disable the interrupt and clear the status */
++	writel(0, port->base + GPIO_INTEN);
++	writel(0, port->base + GPIO_INTGEN);
++
++	/*
++	 * Setup one handler for all GPIO interrupts. Actually setting
++	 * the handler is needed only once, but doing it for every port
++	 * is more robust and easier.
++	 */
++	irq_set_chained_handler(port->irq, ark_gpio_irq_handler);
++
++	if (of_property_read_bool(np, "gpio-ranges")) {
++		port->gc.request = gpiochip_generic_request;
++		port->gc.free = gpiochip_generic_free;
++	}
++
++	port->gc.parent = port->dev;
++	port->gc.label = dev_name(port->dev);
++	port->gc.direction_input  = ark_gpio_direction_input;
++	port->gc.direction_output = ark_gpio_direction_output;
++	port->gc.get = ark_gpio_get;
++	port->gc.set = ark_gpio_set;
++	port->gc.to_irq = ark_gpio_to_irq;
++	port->gc.set_config = ark_gpio_set_config;
++	/*
++	 * Fixed numbers: the boot script uses /sys/class/gpio/gpio91 (Bluetooth
++	 * reset), and other drivers have GPIO numbers in the device tree.
++	 */
++	port->gc.base = of_alias_get_id(np, "gpio") * 32;
++	port->gc.ngpio = 32;
++
++	ret = devm_gpiochip_add_data(&pdev->dev, &port->gc, port);
++	if (ret)
++		goto out_bgio;
++
++	irq_base = devm_irq_alloc_descs(&pdev->dev, -1, 0, 32, numa_node_id());
++	if (irq_base < 0) {
++		ret = irq_base;
++		goto out_bgio;
++	}
++
++	port->domain = irq_domain_create_legacy(dev_fwnode(&pdev->dev), 32,
++						irq_base, 0,
++						&irq_domain_simple_ops, NULL);
++	if (!port->domain) {
++		ret = -ENODEV;
++		goto out_bgio;
++	}
++
++	/* gpio-ark can be a generic irq chip */
++	ret = ark_gpio_init_gc(port, irq_base);
++	if (ret < 0)
++		goto out_irqdomain_remove;
++
++	list_add_tail(&port->node, &ark_gpio_ports);
++
++	return 0;
++
++out_irqdomain_remove:
++	irq_domain_remove(port->domain);
++out_bgio:
++	return dev_err_probe(&pdev->dev, ret, "could not add GPIO port\n");
++}
++
++static struct platform_driver ark_gpio_driver = {
++	.driver = {
++		.name = "gpio-ark",
++		.of_match_table = ark_gpio_of_match,
++	},
++	.probe = ark_gpio_probe,
++};
++
++static int __init ark_gpio_init(void)
++{
++	return platform_driver_register(&ark_gpio_driver);
++}
++postcore_initcall(ark_gpio_init);
+diff --git a/drivers/pinctrl/Kconfig b/drivers/pinctrl/Kconfig
+index 80db4195a..4d5c9468c 100644
+--- a/drivers/pinctrl/Kconfig
++++ b/drivers/pinctrl/Kconfig
+@@ -79,6 +79,15 @@ config PINCTRL_APPLE_GPIO
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called pinctrl-apple-gpio.
+ 
++config PINCTRL_ARKMICRO
++	bool "Arkmicro pinctrl driver"
++	depends on OF
++	depends on ARCH_ARKMICRO
++	select PINMUX
++	select PINCONF
++	help
++	  Say Y here to enable the Arkmicro ark1668 pinctrl driver.
++
+ config PINCTRL_ARTPEC6
+ 	bool "Axis ARTPEC-6 pin controller driver"
+ 	depends on MACH_ARTPEC6
+diff --git a/drivers/pinctrl/Makefile b/drivers/pinctrl/Makefile
+index e0cfb9b7c..d21a35ea9 100644
+--- a/drivers/pinctrl/Makefile
++++ b/drivers/pinctrl/Makefile
+@@ -12,6 +12,7 @@ obj-$(CONFIG_OF)		+= devicetree.o
+ obj-$(CONFIG_PINCTRL_AMD)	+= pinctrl-amd.o
+ obj-$(CONFIG_PINCTRL_AMDISP)	+= pinctrl-amdisp.o
+ obj-$(CONFIG_PINCTRL_APPLE_GPIO) += pinctrl-apple-gpio.o
++obj-$(CONFIG_PINCTRL_ARKMICRO)	+= pinctrl-ark.o
+ obj-$(CONFIG_PINCTRL_ARTPEC6)	+= pinctrl-artpec6.o
+ obj-$(CONFIG_PINCTRL_AS3722)	+= pinctrl-as3722.o
+ obj-$(CONFIG_PINCTRL_AT91)	+= pinctrl-at91.o
+diff --git a/drivers/pinctrl/pinctrl-ark.c b/drivers/pinctrl/pinctrl-ark.c
+new file mode 100644
+index 000000000..6441d258e
+--- /dev/null
++++ b/drivers/pinctrl/pinctrl-ark.c
+@@ -0,0 +1,669 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * arkmicro ark1668 pinctrl driver
++ */
++
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/io.h>
++#include <linux/of.h>
++#include <linux/pinctrl/machine.h>
++#include <linux/pinctrl/pinconf.h>
++#include <linux/pinctrl/pinctrl.h>
++#include <linux/pinctrl/pinmux.h>
++#include <linux/platform_device.h>
++#include <linux/seq_file.h>
++#include <linux/slab.h>
++
++#include "core.h"
++
++#define MAX_PIN_PER_BANK	32
++
++struct ark_pad_ctrl {
++	int reg;
++	int offset;
++	int mask;
++};
++
++static const struct ark_pad_ctrl ark1668_pin_map[] = {
++	{0x1e4, 0, 0x3},
++	{0x1e4, 2, 0x3},
++	{0x1c0, 0, 0xf},
++	{0x1c0, 4, 0xf},
++	{0x1c0, 8, 0xf},
++	{0x1c0, 12, 0xf},
++	{0x1c0, 16, 0xf},
++	{0x1c0, 20, 0xf},
++	{0x1c0, 24, 0xf},
++	{0x1c0, 28, 0xf},
++	{0x1c4, 0, 0xf},
++	{0x1c4, 4, 0xf},
++	{0x1c4, 8, 0xf},
++	{0x1c4, 12, 0xf},
++	{0x1c4, 16, 0xf},
++	{0x1c4, 20, 0xf},
++	{0x1c4, 24, 0xf},
++	{0x1c4, 28, 0xf},
++	{0x1c8, 0, 0xf},
++	{0x1c8, 4, 0xf},
++	{0x1c8, 8, 0xf},
++	{0x1c8, 12, 0xf},
++	{0x1c8, 16, 0xf},
++	{0x1c8, 20, 0xf},
++	{0x1c8, 24, 0xf},
++	{0x1c8, 28, 0xf},
++	{0x1cc, 0, 0xf},
++	{0x1cc, 4, 0xf},
++	{0x1cc, 8, 0xf},
++	{0x1cc, 12, 0xf},
++	{0x1dc, 0, 0x3},
++	{0x1dc, 2, 0x3},
++	{0x1dc, 4, 0x3},
++	{0x1dc, 6, 0x3},
++	{0x1dc, 8, 0x3},
++	{0x1dc, 10, 0x3},
++	{0x1dc, 12, 0x3},
++	{0x1dc, 14, 0x3},
++	{0x1dc, 16, 0x3},
++	{0x1d0, 0, 0xf},
++	{0x1d0, 4, 0xf},
++	{0x1d0, 8, 0xf},
++	{0x1d0, 12, 0xf},
++	{0x1d0, 16, 0xf},
++	{0x1d0, 20, 0xf},
++	{0x1d0, 24, 0xf},
++	{0x1d0, 28, 0xf},
++	{0x1d4, 0, 0xf},
++	{0x1d4, 4, 0xf},
++	{0x1d4, 8, 0xf},
++	{0x1d4, 12, 0xf},
++	{0x1d4, 16, 0xf},
++	{0x1d4, 20, 0xf},
++	{0x1d4, 24, 0xf},
++	{0x1d4, 28, 0xf},
++	{0x1d8, 0, 0xf},
++	{0x1d8, 4, 0xf},
++	{0x1d8, 8, 0xf},
++	{0x1d8, 12, 0xf},
++	{0x1d8, 16, 0xf},
++	{0x1d8, 20, 0xf},
++	{0x1d8, 24, 0xf},
++	{0x1e0, 0, 0x3},
++	{0x1e0, 2, 0x3},
++	{0x1e0, 4, 0x3},
++	{0x1e0, 6, 0x3},
++	{0x1e0, 8, 0x3},
++	{0x1e0, 10, 0x3},
++	{0x1e0, 12, 0x3},
++	{0x1e0, 14, 0x3},
++	{0x1e0, 16, 0x3},
++	{0x1e0, 18, 0x3},
++	{0x1e4, 4, 0x3},
++	{0x1e4, 6, 0x3},
++	{0x1e4, 8, 0x3},
++	{0x1e4, 10, 0x3},
++	{0x1e4, 12, 0x3},
++	{0x1e4, 14, 0x3},
++	{0x1e4, 16, 0x3},
++	{0x1e4, 18, 0x3},
++	{0x1e4, 20, 0x3},
++	{0x1e4, 22, 0x3},
++	{0x1e4, 24, 0x3},
++	{0x1e4, 26, 0x3},
++	{0x1e4, 28, 0x3},
++	{0x1ec, 0, 0x1},
++	{0x1ec, 1, 0x1},
++	{0x1ec, 2, 0x1},
++	{0x1ec, 3, 0x1},
++	{0x1ec, 4, 0x1},
++	{0x1ec, 5, 0x1},
++	{0x1ec, 6, 0x1},
++	{0x1ec, 7, 0x1},
++	{0x1ec, 8, 0x1},
++	{0x1ec, 9, 0x1},
++	{0x1ec, 10, 0x1},
++	{0x1ec, 11, 0x1},
++	{0x1ec, 12, 0x1},
++	{0x1ec, 13, 0x1},
++	{0x1ec, 14, 0x1},
++	{0x1ec, 15, 0x1},
++	{0x1ec, 16, 0x1},
++	{0x1ec, 17, 0x1},
++	{0x1ec, 18, 0x1},
++	{0x1ec, 19, 0x1},
++	{0x1ec, 20, 0x1},
++	{0x1ec, 21, 0x1},
++	{0x1ec, 22, 0x1},
++	{0x1ec, 23, 0x1},
++	{0x1ec, 24, 0x1},
++	{0x1ec, 25, 0x1},
++	{0x1ec, 26, 0x1},
++	{0x1ec, 27, 0x1},
++	{0x1ec, 28, 0x1},
++	{0x1ec, 29, 0x1},
++	{0x1ec, 30, 0x1},
++	{0x1ec, 31, 0x1},
++	{0x1f0, 0, 0x1},
++	{0x1f0, 1, 0x1},
++	{0x1f0, 2, 0x1},
++	{0x1f0, 3, 0x1},
++	{0x1f0, 4, 0x1},
++	{0x1f0, 5, 0x1},
++	{0x1f0, 6, 0x1},
++	{0x1f0, 7, 0x1},
++	{0x1f0, 8, 0x1},
++	{0x1f0, 9, 0x1},
++	{0x1f0, 10, 0x1},
++
++	/* pad not mux with gpio */
++	{0x1e4, 30, 0x1},	/* LVDS CN */
++	{0x1e4, 31, 0x1},	/* LVDS CP */
++	{0x1d8, 31, 0x1},	/* I2S1 SADATA IN/OUT */
++};
++
++struct ark_pmx_func {
++	const char *name;
++	const char **groups;
++	unsigned ngroups;
++};
++
++struct ark_pmx_pin {
++	uint32_t bank;
++	uint32_t pin;
++	uint32_t val;
++	unsigned long conf;
++};
++
++struct ark_group_mux {
++	uint32_t group_mux_reg;
++	uint32_t group_mux_offset;
++	uint32_t group_mux_mask;
++	uint32_t group_mux_val;
++};
++
++struct ark_pin_group {
++	const char *name;
++	struct ark_pmx_pin *pins_conf;
++	unsigned int *pins;
++	unsigned npins;
++	struct ark_group_mux *group_muxs;
++	unsigned ngpmuxs;
++};
++
++struct ark_pinctrl {
++	struct device *dev;
++	struct pinctrl_dev *ctldev;
++	void __iomem *regbase;
++	const struct ark_pad_ctrl *pctrl;
++	int npins;
++	struct ark_pmx_func *functions;
++	int nfunctions;
++
++	struct ark_pin_group *groups;
++	int ngroups;
++};
++
++static inline const struct ark_pin_group *ark_pinctrl_find_group_by_name(const struct ark_pinctrl *info,
++									 const char *name)
++{
++	const struct ark_pin_group *grp = NULL;
++	int i;
++
++	for (i = 0; i < info->ngroups; i++) {
++		if (strcmp(info->groups[i].name, name))
++			continue;
++
++		grp = &info->groups[i];
++		dev_dbg(info->dev, "%s: %d 0:%d\n", name, grp->npins, grp->pins[0]);
++		break;
++	}
++
++	return grp;
++}
++
++static int ark_get_groups_count(struct pinctrl_dev *pctldev)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	return info->ngroups;
++}
++
++static const char *ark_get_group_name(struct pinctrl_dev *pctldev, unsigned selector)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	return info->groups[selector].name;
++}
++
++static int ark_get_group_pins(struct pinctrl_dev *pctldev, unsigned selector, const unsigned **pins, unsigned *npins)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	if (selector >= info->ngroups)
++		return -EINVAL;
++
++	*pins = info->groups[selector].pins;
++	*npins = info->groups[selector].npins;
++
++	return 0;
++}
++
++static void ark_pin_dbg_show(struct pinctrl_dev *pctldev, struct seq_file *s, unsigned offset)
++{
++	seq_printf(s, "%s", dev_name(pctldev->dev));
++}
++
++static int ark_dt_node_to_map(struct pinctrl_dev *pctldev,
++			      struct device_node *np, struct pinctrl_map **map, unsigned *num_maps)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++	const struct ark_pin_group *grp;
++	struct pinctrl_map *new_map;
++	struct device_node *parent;
++	int map_num = 1;
++	int i;
++
++	/*
++	 * first find the group of this node and check if we need to create
++	 * config maps for pins
++	 */
++	grp = ark_pinctrl_find_group_by_name(info, np->name);
++	if (!grp) {
++		dev_err(info->dev, "unable to find group for node %s\n", np->name);
++		return -EINVAL;
++	}
++
++	map_num += grp->npins;
++	new_map = devm_kzalloc(pctldev->dev, sizeof(*new_map) * map_num, GFP_KERNEL);
++	if (!new_map)
++		return -ENOMEM;
++
++	*map = new_map;
++	*num_maps = map_num;
++
++	/* create mux map */
++	parent = of_get_parent(np);
++	if (!parent) {
++		devm_kfree(pctldev->dev, new_map);
++		return -EINVAL;
++	}
++	new_map[0].type = PIN_MAP_TYPE_MUX_GROUP;
++	new_map[0].data.mux.function = parent->name;
++	new_map[0].data.mux.group = np->name;
++	of_node_put(parent);
++
++	/* create config map */
++	new_map++;
++	for (i = 0; i < grp->npins; i++) {
++		new_map[i].type = PIN_MAP_TYPE_CONFIGS_PIN;
++		new_map[i].data.configs.group_or_pin = pin_get_name(pctldev, grp->pins[i]);
++		new_map[i].data.configs.configs = &grp->pins_conf[i].conf;
++		new_map[i].data.configs.num_configs = 1;
++	}
++
++	dev_dbg(pctldev->dev, "maps: function %s group %s num %d\n",
++		(*map)->data.mux.function, (*map)->data.mux.group, map_num);
++
++	return 0;
++}
++
++static void ark_dt_free_map(struct pinctrl_dev *pctldev, struct pinctrl_map *map, unsigned num_maps)
++{
++}
++
++static const struct pinctrl_ops ark_pctrl_ops = {
++	.get_groups_count = ark_get_groups_count,
++	.get_group_name = ark_get_group_name,
++	.get_group_pins = ark_get_group_pins,
++	.pin_dbg_show = ark_pin_dbg_show,
++	.dt_node_to_map = ark_dt_node_to_map,
++	.dt_free_map = ark_dt_free_map,
++};
++
++static int ark_pmx_set(struct pinctrl_dev *pctldev, unsigned selector, unsigned group)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++	const struct ark_pin_group *grp = &info->groups[group];
++	const struct ark_pmx_pin *pins_conf = grp->pins_conf;
++	const struct ark_pmx_pin *pin;
++	uint32_t npins = info->groups[group].npins;
++	int i;
++	const struct ark_pad_ctrl *pctrl;
++	uint32_t val;
++
++	dev_dbg(info->dev, "enable function %s group %s\n", info->functions[selector].name, info->groups[group].name);
++
++	for (i = 0; i < npins; i++) {
++		pin = &pins_conf[i];
++		pctrl = &info->pctrl[grp->pins[i]];
++		val = readl_relaxed(info->regbase + pctrl->reg);
++		val &= ~(pctrl->mask << pctrl->offset);
++		val |= pin->val << pctrl->offset;
++		writel_relaxed(val, info->regbase + pctrl->reg);
++	}
++
++	for (i = 0; i < grp->ngpmuxs; i++) {
++		val = readl_relaxed(info->regbase + grp->group_muxs[i].group_mux_reg);
++		val &= ~(grp->group_muxs[i].group_mux_mask << grp->group_muxs[i].group_mux_offset);
++		val |= grp->group_muxs[i].group_mux_val << grp->group_muxs[i].group_mux_offset;
++		writel_relaxed(val, info->regbase + grp->group_muxs[i].group_mux_reg);
++	}
++
++	return 0;
++}
++
++static int ark_pmx_get_funcs_count(struct pinctrl_dev *pctldev)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	return info->nfunctions;
++}
++
++static const char *ark_pmx_get_func_name(struct pinctrl_dev *pctldev, unsigned selector)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	return info->functions[selector].name;
++}
++
++static int ark_pmx_get_groups(struct pinctrl_dev *pctldev, unsigned selector,
++			      const char *const **groups, unsigned *const num_groups)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++
++	*groups = info->functions[selector].groups;
++	*num_groups = info->functions[selector].ngroups;
++
++	return 0;
++}
++
++static int ark_gpio_request_enable(struct pinctrl_dev *pctldev, struct pinctrl_gpio_range *range, unsigned offset)
++{
++	struct ark_pinctrl *info = pinctrl_dev_get_drvdata(pctldev);
++	const struct ark_pad_ctrl *pctrl;
++	u32 val;
++
++	if (offset >= info->npins)
++		return -EINVAL;
++
++	dev_dbg(info->dev, "enable pin %u as GPIO\n", offset);
++
++	pctrl = &info->pctrl[offset];
++	val = readl_relaxed(info->regbase + pctrl->reg);
++	val &= ~(pctrl->mask << pctrl->offset);
++	writel_relaxed(val, info->regbase + pctrl->reg);
++
++	return 0;
++}
++
++static void ark_gpio_disable_free(struct pinctrl_dev *pctldev, struct pinctrl_gpio_range *range, unsigned offset)
++{
++	struct ark_pinctrl *npct = pinctrl_dev_get_drvdata(pctldev);
++
++	dev_dbg(npct->dev, "disable pin %u as GPIO\n", offset);
++	/* Set the pin to some default state, GPIO is usually default */
++}
++
++static const struct pinmux_ops ark_pmx_ops = {
++	.get_functions_count = ark_pmx_get_funcs_count,
++	.get_function_name = ark_pmx_get_func_name,
++	.get_function_groups = ark_pmx_get_groups,
++	.set_mux = ark_pmx_set,
++	.gpio_request_enable = ark_gpio_request_enable,
++	.gpio_disable_free = ark_gpio_disable_free,
++};
++
++static int ark_pinconf_get(struct pinctrl_dev *pctldev, unsigned pin_id, unsigned long *config)
++{
++	return 0;
++}
++
++static int ark_pinconf_set(struct pinctrl_dev *pctldev, unsigned pin_id, unsigned long *configs, unsigned num_configs)
++{
++	return 0;
++}
++
++static void ark_pinconf_dbg_show(struct pinctrl_dev *pctldev, struct seq_file *s, unsigned pin_id)
++{
++}
++
++static void ark_pinconf_group_dbg_show(struct pinctrl_dev *pctldev, struct seq_file *s, unsigned group)
++{
++}
++
++static const struct pinconf_ops ark_pinconf_ops = {
++	.pin_config_get = ark_pinconf_get,
++	.pin_config_set = ark_pinconf_set,
++	.pin_config_dbg_show = ark_pinconf_dbg_show,
++	.pin_config_group_dbg_show = ark_pinconf_group_dbg_show,
++};
++
++static struct pinctrl_desc ark_pinctrl_desc = {
++	.pctlops = &ark_pctrl_ops,
++	.pmxops = &ark_pmx_ops,
++	.confops = &ark_pinconf_ops,
++	.owner = THIS_MODULE,
++};
++
++static void ark_pinctrl_child_count(struct ark_pinctrl *info, struct device_node *np)
++{
++	struct device_node *child;
++
++	for_each_child_of_node(np, child) {
++		info->nfunctions++;
++		info->ngroups += of_get_child_count(child);
++	}
++}
++
++static int ark_pinctrl_parse_groups(struct device_node *np,
++				    struct ark_pin_group *grp, struct ark_pinctrl *info, u32 index)
++{
++	struct ark_pmx_pin *pin;
++	int size;
++	const __be32 *list;
++	int i;
++
++	dev_dbg(info->dev, "group(%d): %s\n", index, np->name);
++
++	/* Initialise group */
++	grp->name = np->name;
++
++	/*
++	 * the binding format is ark,pins = <bank pin mux ...>,
++	 * do sanity check and calculate pins number
++	 */
++	list = of_get_property(np, "ark,pins", &size);
++	if (!list)
++		return -EINVAL;
++
++	/* we do not check return since it's safe node passed down */
++	size /= sizeof(*list);
++	if (!size || size % 3) {
++		dev_err(info->dev, "wrong pins number or pins and configs should be by 3\n");
++		return -EINVAL;
++	}
++
++	grp->npins = size / 3;
++	pin = grp->pins_conf = devm_kzalloc(info->dev, grp->npins * sizeof(struct ark_pmx_pin), GFP_KERNEL);
++	grp->pins = devm_kzalloc(info->dev, grp->npins * sizeof(unsigned int), GFP_KERNEL);
++	if (!grp->pins_conf || !grp->pins)
++		return -ENOMEM;
++
++	for (i = 0; i < grp->npins; i++) {
++		pin->bank = be32_to_cpu(*list++);
++		pin->pin = be32_to_cpu(*list++);
++		grp->pins[i] = pin->bank * MAX_PIN_PER_BANK + pin->pin;
++		pin->val = be32_to_cpu(*list++);
++		if (grp->pins[i] >= info->npins) {
++			dev_err(info->dev, "%s: no pin %u\n", np->name, grp->pins[i]);
++			return -EINVAL;
++		}
++
++		dev_dbg(info->dev, "pin%d val=%d.\n", grp->pins[i], pin->val);
++		pin++;
++	}
++
++	list = of_get_property(np, "group-mux", &size);
++	if (list) {
++		size /= sizeof(*list);
++		if (size % 4) {
++			dev_err(info->dev, "wrong groupmux number or groupmuxs and configs should be by 4\n");
++			return -EINVAL;
++		}
++		grp->ngpmuxs = size / 4;
++		grp->group_muxs = devm_kzalloc(info->dev, grp->ngpmuxs * sizeof(struct ark_group_mux), GFP_KERNEL);
++		if (!grp->group_muxs)
++			return -ENOMEM;
++		for (i = 0; i < grp->ngpmuxs; i++) {
++			grp->group_muxs[i].group_mux_reg = be32_to_cpu(*list++);
++			grp->group_muxs[i].group_mux_offset = be32_to_cpu(*list++);
++			grp->group_muxs[i].group_mux_mask = be32_to_cpu(*list++);
++			grp->group_muxs[i].group_mux_val = be32_to_cpu(*list++);
++		}
++	}
++
++	return 0;
++}
++
++static int ark_pinctrl_parse_functions(struct device_node *np, struct ark_pinctrl *info, u32 index)
++{
++	struct device_node *child;
++	struct ark_pmx_func *func;
++	struct ark_pin_group *grp;
++	int ret;
++	static u32 grp_index;
++	u32 i = 0;
++
++	dev_dbg(info->dev, "parse function(%d): %s\n", index, np->name);
++
++	func = &info->functions[index];
++
++	/* Initialise function */
++	func->name = np->name;
++	func->ngroups = of_get_child_count(np);
++	if (func->ngroups == 0) {
++		dev_err(info->dev, "no groups defined\n");
++		return -EINVAL;
++	}
++	func->groups = devm_kzalloc(info->dev, func->ngroups * sizeof(char *), GFP_KERNEL);
++	if (!func->groups)
++		return -ENOMEM;
++
++	for_each_child_of_node(np, child) {
++		func->groups[i] = child->name;
++		grp = &info->groups[grp_index++];
++		ret = ark_pinctrl_parse_groups(child, grp, info, i++);
++		if (ret) {
++			of_node_put(child);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static const struct of_device_id ark_pinctrl_of_match[] = {
++	{.compatible = "arkmicro,ark1668-pinctrl",},
++	{ /* sentinel */ }
++};
++
++static int ark_pinctrl_probe_dt(struct platform_device *pdev, struct ark_pinctrl *info)
++{
++	int ret = 0;
++	struct device_node *np = pdev->dev.of_node;
++	struct device_node *child;
++	int i = 0;
++
++	if (!np)
++		return -ENODEV;
++
++	info->dev = &pdev->dev;
++	ark_pinctrl_child_count(info, np);
++
++	dev_dbg(&pdev->dev, "nfunctions = %d\n", info->nfunctions);
++	dev_dbg(&pdev->dev, "ngroups = %d\n", info->ngroups);
++
++	info->functions = devm_kzalloc(&pdev->dev, info->nfunctions * sizeof(struct ark_pmx_func), GFP_KERNEL);
++	if (!info->functions)
++		return -ENOMEM;
++
++	info->groups = devm_kzalloc(&pdev->dev, info->ngroups * sizeof(struct ark_pin_group), GFP_KERNEL);
++	if (!info->groups)
++		return -ENOMEM;
++
++	dev_dbg(&pdev->dev, "nfunctions = %d\n", info->nfunctions);
++	dev_dbg(&pdev->dev, "ngroups = %d\n", info->ngroups);
++
++	for_each_child_of_node(np, child) {
++		ret = ark_pinctrl_parse_functions(child, info, i++);
++		if (ret) {
++			dev_err(&pdev->dev, "failed to parse function\n");
++			of_node_put(child);
++			return ret;
++		}
++	}
++
++	return 0;
++}
++
++static int ark_pinctrl_probe(struct platform_device *pdev)
++{
++	struct ark_pinctrl *info;
++	struct pinctrl_pin_desc *pdesc;
++	int ret, i;
++
++	info = devm_kzalloc(&pdev->dev, sizeof(*info), GFP_KERNEL);
++	if (!info)
++		return -ENOMEM;
++
++	info->regbase = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(info->regbase))
++		return PTR_ERR(info->regbase);
++
++	info->pctrl = ark1668_pin_map;
++	info->npins = ARRAY_SIZE(ark1668_pin_map);
++
++	ret = ark_pinctrl_probe_dt(pdev, info);
++	if (ret)
++		return ret;
++
++	pdesc = devm_kcalloc(&pdev->dev, info->npins, sizeof(*pdesc), GFP_KERNEL);
++	if (!pdesc)
++		return -ENOMEM;
++
++	for (i = 0; i < info->npins; i++) {
++		pdesc[i].number = i;
++		pdesc[i].name = devm_kasprintf(&pdev->dev, GFP_KERNEL, "pin%d", i);
++		if (!pdesc[i].name)
++			return -ENOMEM;
++	}
++
++	ark_pinctrl_desc.name = dev_name(&pdev->dev);
++	ark_pinctrl_desc.pins = pdesc;
++	ark_pinctrl_desc.npins = info->npins;
++
++	platform_set_drvdata(pdev, info);
++	info->ctldev = devm_pinctrl_register(&pdev->dev, &ark_pinctrl_desc, info);
++	if (IS_ERR(info->ctldev))
++		return dev_err_probe(&pdev->dev, PTR_ERR(info->ctldev),
++				     "could not register ark pinctrl driver\n");
++
++	dev_info(&pdev->dev, "initialized ark pinctrl driver\n");
++
++	return 0;
++}
++
++static struct platform_driver ark_pinctrl_driver = {
++	.driver = {
++		   .name = "pinctrl-ark",
++		   .of_match_table = ark_pinctrl_of_match,
++		   },
++	.probe = ark_pinctrl_probe,
++};
++
++static int __init ark_pinctrl_init(void)
++{
++	return platform_driver_register(&ark_pinctrl_driver);
++}
++
++postcore_initcall(ark_pinctrl_init);
+diff --git a/include/dt-bindings/clock/ark-clk.h b/include/dt-bindings/clock/ark-clk.h
+new file mode 100644
+index 000000000..f9072da51
+--- /dev/null
++++ b/include/dt-bindings/clock/ark-clk.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * This header provides constants for ark clk.
++ *
++ * The constants defined in this header are being used in dts.
++ *
++ * Licensed under GPLv2 or later.
++ */
++
++#ifndef _DT_BINDINGS_CLK_ARK_H
++#define _DT_BINDINGS_CLK_ARK_H
++
++#define ARK_CLK_DIVMODE_NOZERO		0		/* div = div ? div : 1 */
++#define ARK_CLK_DIVMODE_PLUSONE		1		/* div = div + 1 */
++#define ARK_CLK_DIVMODE_DOUBLE		2		/* div = div * 2 */
++#define ARK_CLK_DIVMODE_EXPONENT	3		/* div = 1 << div */
++#define ARK_CLK_DIVMODE_PONEDOUBLE	4		/* div = (div + 1) * 2 */
++
++#define ARK_CLK_WDT_DIV16           0
++#define ARK_CLK_WDT_DIV32           1
++#define ARK_CLK_WDT_DIV64           2
++#define ARK_CLK_WDT_DIV128          3
++
++#endif
+diff --git a/include/dt-bindings/pinctrl/ark-pinfunc.h b/include/dt-bindings/pinctrl/ark-pinfunc.h
+new file mode 100644
+index 000000000..eb8aee4ce
+--- /dev/null
++++ b/include/dt-bindings/pinctrl/ark-pinfunc.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Arkmicro's pinctrl bindings
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++*/
++
++
++#define ARK_PBANK_0		0
++#define ARK_PBANK_1		1
++#define ARK_PBANK_2		2
++#define ARK_PBANK_3		3
++#define ARK_PBANK_4		4
++#define ARK_PBANK_5		5
++
++#define ARK_PVAL_0		0
++#define ARK_PVAL_1		1
++#define ARK_PVAL_2		2
++#define ARK_PVAL_3		3
++#define ARK_PVAL_4		4
++#define ARK_PVAL_5		5
++#define ARK_PVAL_6		6
++#define ARK_PVAL_7		7
++
++#define ARK_PDRV_2mA	0
++#define ARK_PDRV_4mA	1
++#define ARK_PDRV_8mA	2
++#define ARK_PDRV_16mA	3

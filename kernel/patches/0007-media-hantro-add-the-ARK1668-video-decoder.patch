@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:35 +1100
+Subject: [PATCH] media: hantro: add the ARK1668 video decoder
+
+---
+ drivers/media/platform/verisilicon/Kconfig    |  10 +-
+ drivers/media/platform/verisilicon/Makefile   |   3 +
+ .../platform/verisilicon/ark1668_vdec_hw.c    | 148 ++++++++++++++++++
+ drivers/media/platform/verisilicon/hantro.h   |  31 ++++
+ .../media/platform/verisilicon/hantro_drv.c   |   3 +
+ .../platform/verisilicon/hantro_g1_h264_dec.c |   2 +
+ .../media/platform/verisilicon/hantro_hw.h    |   1 +
+ 7 files changed, 197 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/media/platform/verisilicon/ark1668_vdec_hw.c
+
+diff --git a/drivers/media/platform/verisilicon/Kconfig b/drivers/media/platform/verisilicon/Kconfig
+index 3272a24db..e1eff6628 100644
+--- a/drivers/media/platform/verisilicon/Kconfig
++++ b/drivers/media/platform/verisilicon/Kconfig
+@@ -4,7 +4,7 @@ comment "Verisilicon media platform drivers"
+ 
+ config VIDEO_HANTRO
+ 	tristate "Hantro VPU driver"
+-	depends on ARCH_MXC || ARCH_ROCKCHIP || ARCH_AT91 || ARCH_SUNXI || ARCH_STM32 || COMPILE_TEST
++	depends on ARCH_MXC || ARCH_ROCKCHIP || ARCH_AT91 || ARCH_SUNXI || ARCH_STM32 || ARCH_ARKMICRO || COMPILE_TEST
+ 	depends on V4L_MEM2MEM_DRIVERS
+ 	depends on VIDEO_DEV
+ 	select MEDIA_CONTROLLER
+@@ -37,6 +37,14 @@ config VIDEO_HANTRO_IMX8M
+ 	help
+ 	  Enable support for i.MX8M SoCs.
+ 
++config VIDEO_HANTRO_ARK1668
++	bool "Hantro VDEC ARK1668 support"
++	depends on VIDEO_HANTRO
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	default y
++	help
++	  Enable support for H.264 decoding on Arkmicro ARK1668 SoCs.
++
+ config VIDEO_HANTRO_SAMA5D4
+ 	bool "Hantro VDEC SAMA5D4 support"
+ 	depends on VIDEO_HANTRO
+diff --git a/drivers/media/platform/verisilicon/Makefile b/drivers/media/platform/verisilicon/Makefile
+index f6f019d04..cb7f49a83 100644
+--- a/drivers/media/platform/verisilicon/Makefile
++++ b/drivers/media/platform/verisilicon/Makefile
+@@ -24,6 +24,9 @@ hantro-vpu-y += \
+ hantro-vpu-$(CONFIG_VIDEO_HANTRO_IMX8M) += \
+ 		imx8m_vpu_hw.o
+ 
++hantro-vpu-$(CONFIG_VIDEO_HANTRO_ARK1668) += \
++		ark1668_vdec_hw.o
++
+ hantro-vpu-$(CONFIG_VIDEO_HANTRO_SAMA5D4) += \
+ 		sama5d4_vdec_hw.o
+ 
+diff --git a/drivers/media/platform/verisilicon/ark1668_vdec_hw.c b/drivers/media/platform/verisilicon/ark1668_vdec_hw.c
+new file mode 100644
+index 000000000..f6464222b
+--- /dev/null
++++ b/drivers/media/platform/verisilicon/ark1668_vdec_hw.c
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Hantro G1 decoder in the Arkmicro ARK1668
++ *
++ * H.264 only, without the post-processor. Based on sama5d4_vdec_hw.c.
++ */
++
++#include <linux/clk.h>
++
++#include "hantro.h"
++#include "hantro_g1_regs.h"
++
++/* what the ID register, the first one, reads on the ARK1668 */
++#define ARK1668_VDEC_PROD_ID	0x6731
++
++/* in G1_REG_INTERRUPT; from Arkmicro's hx170dec driver (GPL), VDEC_DIR_ABORT */
++#define ARK1668_VDEC_ABORT	BIT(5)
++
++static const struct hantro_fmt ark1668_vdec_fmts[] = {
++	{
++		.fourcc = V4L2_PIX_FMT_NV12,
++		.codec_mode = HANTRO_MODE_NONE,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_HD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_HD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++	{
++		.fourcc = V4L2_PIX_FMT_H264_SLICE,
++		.codec_mode = HANTRO_MODE_H264_DEC,
++		.max_depth = 2,
++		.frmsize = {
++			.min_width = FMT_MIN_WIDTH,
++			.max_width = FMT_HD_WIDTH,
++			.step_width = MB_DIM,
++			.min_height = FMT_MIN_HEIGHT,
++			.max_height = FMT_HD_HEIGHT,
++			.step_height = MB_DIM,
++		},
++	},
++};
++
++/*
++ * Read back every register written for this job before the decoder starts, and
++ * write it again if it doesn't hold the value. Writes do get lost: on a P305 in
++ * use, registers 18 to 26 (reference pictures) once kept their old values, in
++ * about 80 seconds of video. OpenP2000 had seen pictures decoded from the wrong
++ * reference on the same chip, and cured it by recording the writes.
++ */
++static void ark1668_vdec_prestart(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++	struct hantro_reg_shadow *s = vpu->dec_shadow;
++	unsigned int r;
++
++	for_each_set_bit(r, s->written, HANTRO_REG_SHADOW_NUM) {
++		unsigned int tries;
++		u32 got;
++
++		if (r == G1_REG_INTERRUPT / 4)
++			continue;
++		for (tries = 0; tries < 4; tries++) {
++			got = readl(vpu->dec_base + r * 4);
++			if (got == s->val[r])
++				break;
++			dev_warn_ratelimited(vpu->dev,
++					     "register %u reads %08x, not %08x; writing it again\n",
++					     r, got, s->val[r]);
++			writel(s->val[r], vpu->dec_base + r * 4);
++		}
++	}
++	bitmap_zero(s->written, HANTRO_REG_SHADOW_NUM);
++}
++
++static int ark1668_vdec_hw_init(struct hantro_dev *vpu)
++{
++	struct clk *clk = vpu->clocks[0].clk;
++	u32 id;
++	int ret;
++
++	vpu->dec_shadow = devm_kzalloc(vpu->dev, sizeof(*vpu->dec_shadow),
++				       GFP_KERNEL);
++	if (!vpu->dec_shadow)
++		return -ENOMEM;
++
++	ret = clk_prepare_enable(clk);
++	if (ret)
++		return ret;
++	id = vdpu_read(vpu, 0);
++
++	if (id >> 16 != ARK1668_VDEC_PROD_ID) {
++		clk_disable_unprepare(clk);
++		dev_err(vpu->dev, "unexpected decoder ID %#010x\n", id);
++		return -ENODEV;
++	}
++
++	/*
++	 * Leave the clock on. The older driver, known to work on this chip,
++	 * never turns it off; whether the decoder copes with that is untested.
++	 */
++	dev_info(vpu->dev, "decoder ID %#010x\n", id);
++	return 0;
++}
++
++/*
++ * Stop a decoder that hangs. hantro_g1_reset() uses G1_REG_SOFT_RESET, which
++ * lies past this decoder's last register.
++ */
++static void ark1668_vdec_reset(struct hantro_ctx *ctx)
++{
++	struct hantro_dev *vpu = ctx->dev;
++
++	vdpu_write(vpu, G1_REG_INTERRUPT_DEC_IRQ_DIS | ARK1668_VDEC_ABORT,
++		   G1_REG_INTERRUPT);
++	vdpu_write(vpu, G1_REG_CONFIG_DEC_CLK_GATE_E, G1_REG_CONFIG);
++}
++
++static const struct hantro_codec_ops ark1668_vdec_codec_ops[] = {
++	[HANTRO_MODE_H264_DEC] = {
++		.run = hantro_g1_h264_dec_run,
++		.reset = ark1668_vdec_reset,
++		.init = hantro_h264_dec_init,
++		.exit = hantro_h264_dec_exit,
++	},
++};
++
++static const struct hantro_irq ark1668_vdec_irqs[] = {
++	{ "vdec", hantro_g1_irq },
++};
++
++static const char * const ark1668_vdec_clk_names[] = { "vdec_clk" };
++
++const struct hantro_variant ark1668_vdec_variant = {
++	.dec_fmts = ark1668_vdec_fmts,
++	.num_dec_fmts = ARRAY_SIZE(ark1668_vdec_fmts),
++	.codec = HANTRO_H264_DECODER,
++	.codec_ops = ark1668_vdec_codec_ops,
++	.init = ark1668_vdec_hw_init,
++	.g1_prestart = ark1668_vdec_prestart,
++	.irqs = ark1668_vdec_irqs,
++	.num_irqs = ARRAY_SIZE(ark1668_vdec_irqs),
++	.clk_names = ark1668_vdec_clk_names,
++	.num_clocks = ARRAY_SIZE(ark1668_vdec_clk_names),
++};
+diff --git a/drivers/media/platform/verisilicon/hantro.h b/drivers/media/platform/verisilicon/hantro.h
+index 0353de154..90601ab15 100644
+--- a/drivers/media/platform/verisilicon/hantro.h
++++ b/drivers/media/platform/verisilicon/hantro.h
+@@ -77,6 +77,8 @@ struct hantro_irq {
+  * @double_buffer:		core needs double buffering
+  * @legacy_regs:		core uses legacy register set
+  * @late_postproc:		postproc must be set up at the end of the job
++ * @g1_prestart:		optional, called by the G1 H.264 decoder when a job's
++ *				registers are written, just before the start
+  * @shared_devices:		an array of device ids that cannot run concurrently
+  */
+ struct hantro_variant {
+@@ -102,9 +104,23 @@ struct hantro_variant {
+ 	unsigned int double_buffer : 1;
+ 	unsigned int legacy_regs : 1;
+ 	unsigned int late_postproc : 1;
++	void (*g1_prestart)(struct hantro_ctx *ctx);
+ 	const struct of_device_id *shared_devices;
+ };
+ 
++#define HANTRO_REG_SHADOW_NUM	128
++
++/**
++ * struct hantro_reg_shadow - what the driver last wrote to decoder registers
++ *
++ * @val:	last value written, per 32-bit register
++ * @written:	registers written for the current job
++ */
++struct hantro_reg_shadow {
++	u32 val[HANTRO_REG_SHADOW_NUM];
++	DECLARE_BITMAP(written, HANTRO_REG_SHADOW_NUM);
++};
++
+ /**
+  * enum hantro_codec_mode - codec operating mode.
+  * @HANTRO_MODE_NONE:  No operating mode. Used for RAW video formats.
+@@ -192,6 +208,7 @@ hantro_vdev_to_func(struct video_device *vdev)
+  * @irqlock:		Spinlock to synchronize access to data structures
+  *			shared with interrupt handlers.
+  * @variant:		Hardware variant-specific parameters.
++ * @dec_shadow:		optional record of the decoder registers written
+  * @watchdog_work:	Delayed work for hardware timeout handling.
+  */
+ struct hantro_dev {
+@@ -213,6 +230,7 @@ struct hantro_dev {
+ 	spinlock_t irqlock;
+ 	const struct hantro_variant *variant;
+ 	struct delayed_work watchdog_work;
++	struct hantro_reg_shadow *dec_shadow;
+ };
+ 
+ /**
+@@ -411,16 +429,29 @@ static __always_inline u32 vepu_read(struct hantro_dev *vpu, u32 reg)
+ 	return val;
+ }
+ 
++static __always_inline void hantro_dec_shadow(struct hantro_dev *vpu,
++					      u32 val, u32 reg)
++{
++	struct hantro_reg_shadow *s = vpu->dec_shadow;
++
++	if (s && reg / 4 < HANTRO_REG_SHADOW_NUM) {
++		s->val[reg / 4] = val;
++		__set_bit(reg / 4, s->written);
++	}
++}
++
+ static __always_inline void vdpu_write_relaxed(struct hantro_dev *vpu,
+ 					       u32 val, u32 reg)
+ {
+ 	vpu_debug(6, "0x%04x = 0x%08x\n", reg / 4, val);
++	hantro_dec_shadow(vpu, val, reg);
+ 	writel_relaxed(val, vpu->dec_base + reg);
+ }
+ 
+ static __always_inline void vdpu_write(struct hantro_dev *vpu, u32 val, u32 reg)
+ {
+ 	vpu_debug(6, "0x%04x = 0x%08x\n", reg / 4, val);
++	hantro_dec_shadow(vpu, val, reg);
+ 	writel(val, vpu->dec_base + reg);
+ }
+ 
+diff --git a/drivers/media/platform/verisilicon/hantro_drv.c b/drivers/media/platform/verisilicon/hantro_drv.c
+index a35f6392c..0e41e6172 100644
+--- a/drivers/media/platform/verisilicon/hantro_drv.c
++++ b/drivers/media/platform/verisilicon/hantro_drv.c
+@@ -729,6 +729,9 @@ static const struct of_device_id of_hantro_match[] = {
+ 	{ .compatible = "nxp,imx8mq-vpu-g1", .data = &imx8mq_vpu_g1_variant },
+ 	{ .compatible = "nxp,imx8mq-vpu-g2", .data = &imx8mq_vpu_g2_variant },
+ #endif
++#ifdef CONFIG_VIDEO_HANTRO_ARK1668
++	{ .compatible = "on2,ark-vdec", .data = &ark1668_vdec_variant, },
++#endif
+ #ifdef CONFIG_VIDEO_HANTRO_SAMA5D4
+ 	{ .compatible = "microchip,sama5d4-vdec", .data = &sama5d4_vdec_variant, },
+ #endif
+diff --git a/drivers/media/platform/verisilicon/hantro_g1_h264_dec.c b/drivers/media/platform/verisilicon/hantro_g1_h264_dec.c
+index ad5c1a663..807c5f202 100644
+--- a/drivers/media/platform/verisilicon/hantro_g1_h264_dec.c
++++ b/drivers/media/platform/verisilicon/hantro_g1_h264_dec.c
+@@ -278,6 +278,8 @@ int hantro_g1_h264_dec_run(struct hantro_ctx *ctx)
+ 			   G1_REG_CONFIG_DEC_STRSWAP32_E |
+ 			   G1_REG_CONFIG_DEC_CLK_GATE_E,
+ 			   G1_REG_CONFIG);
++	if (vpu->variant->g1_prestart)
++		vpu->variant->g1_prestart(ctx);
+ 	vdpu_write(vpu, G1_REG_INTERRUPT_DEC_E, G1_REG_INTERRUPT);
+ 
+ 	return 0;
+diff --git a/drivers/media/platform/verisilicon/hantro_hw.h b/drivers/media/platform/verisilicon/hantro_hw.h
+index 5f2011529..2e19e27e0 100644
+--- a/drivers/media/platform/verisilicon/hantro_hw.h
++++ b/drivers/media/platform/verisilicon/hantro_hw.h
+@@ -415,6 +415,7 @@ extern const struct hantro_variant rk3399_vpu_variant;
+ extern const struct hantro_variant rk3568_vepu_variant;
+ extern const struct hantro_variant rk3568_vpu_variant;
+ extern const struct hantro_variant rk3588_vpu981_variant;
++extern const struct hantro_variant ark1668_vdec_variant;
+ extern const struct hantro_variant sama5d4_vdec_variant;
+ extern const struct hantro_variant sunxi_vpu_variant;
+ extern const struct hantro_variant stm32mp25_vdec_variant;

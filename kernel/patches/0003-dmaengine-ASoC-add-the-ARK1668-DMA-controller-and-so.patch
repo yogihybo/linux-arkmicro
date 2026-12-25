@@ -1,0 +1,3121 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:33 +1100
+Subject: [PATCH] dmaengine, ASoC: add the ARK1668 DMA controller and sound
+
+---
+ drivers/dma/Kconfig                         |    8 +
+ drivers/dma/Makefile                        |    1 +
+ drivers/dma/ark-dma.c                       | 1561 +++++++++++++++++++
+ drivers/dma/ark-dma.h                       |  370 +++++
+ include/linux/dma/ark-dma.h                 |   26 +
+ sound/soc/Kconfig                           |    1 +
+ sound/soc/Makefile                          |    1 +
+ sound/soc/arkmicro/Kconfig                  |   29 +
+ sound/soc/arkmicro/Makefile                 |    6 +
+ sound/soc/arkmicro/ark1668-sdadc-codec.c    |   69 +
+ sound/soc/arkmicro/ark1668-sddac-codec.c    |  207 +++
+ sound/soc/arkmicro/ark1668_i2s.c            |  591 +++++++
+ sound/soc/arkmicro/ark1668_i2s.h            |   15 +
+ sound/soc/arkmicro/ark1668_i2s_sddac_regs.h |  100 ++
+ 14 files changed, 2985 insertions(+)
+ create mode 100644 drivers/dma/ark-dma.c
+ create mode 100644 drivers/dma/ark-dma.h
+ create mode 100644 include/linux/dma/ark-dma.h
+ create mode 100644 sound/soc/arkmicro/Kconfig
+ create mode 100644 sound/soc/arkmicro/Makefile
+ create mode 100755 sound/soc/arkmicro/ark1668-sdadc-codec.c
+ create mode 100755 sound/soc/arkmicro/ark1668-sddac-codec.c
+ create mode 100755 sound/soc/arkmicro/ark1668_i2s.c
+ create mode 100755 sound/soc/arkmicro/ark1668_i2s.h
+ create mode 100644 sound/soc/arkmicro/ark1668_i2s_sddac_regs.h
+
+diff --git a/drivers/dma/Kconfig b/drivers/dma/Kconfig
+index b8a74b179..7031017d5 100644
+--- a/drivers/dma/Kconfig
++++ b/drivers/dma/Kconfig
+@@ -92,6 +92,14 @@ config APPLE_ADMAC
+ 	help
+ 	  Enable support for Audio DMA Controller found on Apple Silicon SoCs.
+ 
++config ARK_DMA
++	tristate "Arkmicro DMA support"
++	depends on ARCH_ARKMICRO
++	select DMA_ENGINE
++	help
++	  Support the DMA controller in the Arkmicro ARK1668. It's used by sound
++	  and the second MMC controller.
++
+ config ARM_DMA350
+ 	tristate "Arm DMA-350 support"
+ 	depends on ARM || ARM64 || COMPILE_TEST
+diff --git a/drivers/dma/Makefile b/drivers/dma/Makefile
+index a54d76883..59e274d32 100644
+--- a/drivers/dma/Makefile
++++ b/drivers/dma/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_ALTERA_MSGDMA) += altera-msgdma.o
+ obj-$(CONFIG_AMBA_PL08X) += amba-pl08x.o
+ obj-$(CONFIG_AMCC_PPC440SPE_ADMA) += ppc4xx/
+ obj-$(CONFIG_APPLE_ADMAC) += apple-admac.o
++obj-$(CONFIG_ARK_DMA) += ark-dma.o
+ obj-$(CONFIG_ARM_DMA350) += arm-dma350.o
+ obj-$(CONFIG_AT_HDMAC) += at_hdmac.o
+ obj-$(CONFIG_AT_XDMAC) += at_xdmac.o
+diff --git a/drivers/dma/ark-dma.c b/drivers/dma/ark-dma.c
+new file mode 100644
+index 000000000..dba062ffc
+--- /dev/null
++++ b/drivers/dma/ark-dma.c
+@@ -0,0 +1,1561 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Arkmicro DMA controller driver
++ *
++ * The controller is a Synopsys DesignWare AHB Central DMA Controller, and this
++ * driver is derived from drivers/dma/dw:
++ *
++ * Copyright (C) 2007-2008 Atmel Corporation
++ * Copyright (C) 2010-2011 ST Microelectronics
++ * Copyright (C) 2013 Intel Corporation
++ *
++ * It's separate because sound needs three things drivers/dma/dw doesn't do:
++ * endless (cyclic) transfers, completion handling ahead of the network softirqs,
++ * and leaving the controller running at probe, as the boot loader may be using it.
++ */
++
++#include <linux/module.h>
++#include <linux/device.h>
++#include <linux/clk.h>
++#include <linux/pm.h>
++#include <linux/platform_device.h>
++#include <linux/dmaengine.h>
++#include <linux/dma/ark-dma.h>
++#include <linux/dma-mapping.h>
++#include <linux/of.h>
++#include <linux/of_dma.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/dmapool.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/mm.h>
++#include <linux/slab.h>
++
++#include "dmaengine.h"
++#include "ark-dma.h"
++
++#define DRV_NAME	"ark-dw-dmac"
++
++static u32 dwc_default_ctllo(struct dw_dma_chan *dwc)
++{
++	struct dma_slave_config *sconfig = &dwc->dma_sconfig;
++	bool to_dev = dwc->direction == DMA_MEM_TO_DEV;
++	u8 dms = to_dev ? dwc->dws.p_master : dwc->dws.m_master;
++	u8 sms = to_dev ? dwc->dws.m_master : dwc->dws.p_master;
++
++	return DWC_CTLL_DST_MSIZE(sconfig->dst_maxburst) |
++	       DWC_CTLL_SRC_MSIZE(sconfig->src_maxburst) |
++	       DWC_CTLL_LLP_D_EN | DWC_CTLL_LLP_S_EN |
++	       DWC_CTLL_DMS(dms) | DWC_CTLL_SMS(sms);
++}
++
++/* The set of bus widths supported by the DMA controller */
++#define DW_DMA_BUSWIDTHS			  \
++	(BIT(DMA_SLAVE_BUSWIDTH_UNDEFINED)	| \
++	 BIT(DMA_SLAVE_BUSWIDTH_1_BYTE)		| \
++	 BIT(DMA_SLAVE_BUSWIDTH_2_BYTES)	| \
++	 BIT(DMA_SLAVE_BUSWIDTH_4_BYTES))
++
++/*----------------------------------------------------------------------*/
++
++static struct device *chan2dev(struct dma_chan *chan)
++{
++	return &chan->dev->device;
++}
++
++static struct dw_desc *dwc_first_active(struct dw_dma_chan *dwc)
++{
++	return to_dw_desc(dwc->active_list.next);
++}
++
++static dma_cookie_t dwc_tx_submit(struct dma_async_tx_descriptor *tx)
++{
++	struct dw_desc		*desc = txd_to_dw_desc(tx);
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(tx->chan);
++	dma_cookie_t		cookie;
++	unsigned long		flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	cookie = dma_cookie_assign(tx);
++
++	/*
++	 * REVISIT: We should attempt to chain as many descriptors as
++	 * possible, perhaps even appending to those already submitted
++	 * for DMA. But this is hard to do in a race-free manner.
++	 */
++
++	list_add_tail(&desc->desc_node, &dwc->queue);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	dev_vdbg(chan2dev(tx->chan), "%s: queued %u\n",
++		 __func__, desc->txd.cookie);
++
++	return cookie;
++}
++
++static struct dw_desc *dwc_desc_get(struct dw_dma_chan *dwc)
++{
++	struct dw_dma *dw = to_dw_dma(dwc->chan.device);
++	struct dw_desc *desc;
++	dma_addr_t phys;
++
++	desc = dma_pool_zalloc(dw->desc_pool, GFP_ATOMIC, &phys);
++	if (!desc)
++		return NULL;
++
++	dwc->descs_allocated++;
++	INIT_LIST_HEAD(&desc->tx_list);
++	dma_async_tx_descriptor_init(&desc->txd, &dwc->chan);
++	desc->txd.tx_submit = dwc_tx_submit;
++	desc->txd.flags = DMA_CTRL_ACK;
++	desc->txd.phys = phys;
++	return desc;
++}
++
++static void dwc_desc_put(struct dw_dma_chan *dwc, struct dw_desc *desc)
++{
++	struct dw_dma *dw = to_dw_dma(dwc->chan.device);
++	struct dw_desc *child, *_next;
++
++	if (unlikely(!desc))
++		return;
++
++	list_for_each_entry_safe(child, _next, &desc->tx_list, desc_node) {
++		list_del(&child->desc_node);
++		dma_pool_free(dw->desc_pool, child, child->txd.phys);
++		dwc->descs_allocated--;
++	}
++
++	dma_pool_free(dw->desc_pool, desc, desc->txd.phys);
++	dwc->descs_allocated--;
++}
++
++static void dwc_initialize(struct dw_dma_chan *dwc)
++{
++	struct dw_dma *dw = to_dw_dma(dwc->chan.device);
++	u32 cfghi = DWC_CFGH_FIFO_MODE;
++	u32 cfglo = DWC_CFGL_CH_PRIOR(dwc->priority);
++
++	if (test_bit(DW_DMA_IS_INITIALIZED, &dwc->flags))
++		return;
++
++	cfghi |= DWC_CFGH_DST_PER(dwc->dws.req_id);
++	cfghi |= DWC_CFGH_SRC_PER(dwc->dws.req_id);
++
++	channel_writel(dwc, CFG_LO, cfglo);
++	channel_writel(dwc, CFG_HI, cfghi);
++
++	/* Enable interrupts */
++	channel_set_bit(dw, MASK.XFER, dwc->mask);
++	channel_set_bit(dw, MASK.ERROR, dwc->mask);
++
++	set_bit(DW_DMA_IS_INITIALIZED, &dwc->flags);
++}
++
++/*----------------------------------------------------------------------*/
++
++static inline void dwc_dump_chan_regs(struct dw_dma_chan *dwc)
++{
++	dev_err(chan2dev(&dwc->chan),
++		"  SAR: 0x%x DAR: 0x%x LLP: 0x%x CTL: 0x%x:%08x\n",
++		channel_readl(dwc, SAR),
++		channel_readl(dwc, DAR),
++		channel_readl(dwc, LLP),
++		channel_readl(dwc, CTL_HI),
++		channel_readl(dwc, CTL_LO));
++}
++
++static inline void dwc_chan_disable(struct dw_dma *dw, struct dw_dma_chan *dwc)
++{
++	channel_clear_bit(dw, CH_EN, dwc->mask);
++	while (dma_readl(dw, CH_EN) & dwc->mask)
++		cpu_relax();
++}
++
++/*----------------------------------------------------------------------*/
++
++/* Called with dwc->lock held and bh disabled */
++static void dwc_dostart(struct dw_dma_chan *dwc, struct dw_desc *first)
++{
++	struct dw_dma	*dw = to_dw_dma(dwc->chan.device);
++	u8		lms = DWC_LLP_LMS(dwc->dws.m_master);
++
++	/* ASSERT:  channel is idle */
++	if (dma_readl(dw, CH_EN) & dwc->mask) {
++		dev_err(chan2dev(&dwc->chan),
++			"%s: BUG: Attempted to start non-idle channel\n",
++			__func__);
++		dwc_dump_chan_regs(dwc);
++
++		/* The tasklet will hopefully advance the queue... */
++		return;
++	}
++
++	dwc_initialize(dwc);
++
++	channel_writel(dwc, LLP, first->txd.phys | lms);
++	channel_writel(dwc, CTL_LO, DWC_CTLL_LLP_D_EN | DWC_CTLL_LLP_S_EN);
++	channel_writel(dwc, CTL_HI, 0);
++	channel_set_bit(dw, CH_EN, dwc->mask);
++}
++
++static void dwc_dostart_first_queued(struct dw_dma_chan *dwc)
++{
++	struct dw_desc *desc;
++
++	if (list_empty(&dwc->queue))
++		return;
++
++	list_move(dwc->queue.next, &dwc->active_list);
++	desc = dwc_first_active(dwc);
++	dev_vdbg(chan2dev(&dwc->chan), "%s: started %u\n", __func__, desc->txd.cookie);
++	dwc_dostart(dwc, desc);
++}
++
++/*----------------------------------------------------------------------*/
++
++static void
++dwc_descriptor_complete(struct dw_dma_chan *dwc, struct dw_desc *desc,
++		bool callback_required)
++{
++	struct dma_async_tx_descriptor	*txd = &desc->txd;
++	struct dw_desc			*child;
++	unsigned long			flags;
++	struct dmaengine_desc_callback	cb;
++
++	dev_vdbg(chan2dev(&dwc->chan), "descriptor %u complete\n", txd->cookie);
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	dma_cookie_complete(txd);
++	if (callback_required)
++		dmaengine_desc_get_callback(txd, &cb);
++	else
++		memset(&cb, 0, sizeof(cb));
++
++	/* async_tx_ack */
++	list_for_each_entry(child, &desc->tx_list, desc_node)
++		async_tx_ack(&child->txd);
++	async_tx_ack(&desc->txd);
++	dwc_desc_put(dwc, desc);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	dmaengine_desc_callback_invoke(&cb, NULL);
++}
++
++static void dwc_complete_all(struct dw_dma *dw, struct dw_dma_chan *dwc)
++{
++	struct dw_desc *desc, *_desc;
++	LIST_HEAD(list);
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (dma_readl(dw, CH_EN) & dwc->mask) {
++		dev_err(chan2dev(&dwc->chan),
++			"BUG: XFER bit set, but channel not idle!\n");
++
++		/* Try to continue after resetting the channel... */
++		dwc_chan_disable(dw, dwc);
++	}
++
++	/*
++	 * Submit queued descriptors ASAP, i.e. before we go through
++	 * the completed ones.
++	 */
++	list_splice_init(&dwc->active_list, &list);
++	dwc_dostart_first_queued(dwc);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	list_for_each_entry_safe(desc, _desc, &list, desc_node)
++		dwc_descriptor_complete(dwc, desc, true);
++}
++
++/* Returns how many bytes were already received from source */
++static inline u32 dwc_get_sent(struct dw_dma_chan *dwc)
++{
++	u32 ctlhi = channel_readl(dwc, CTL_HI);
++	u32 ctllo = channel_readl(dwc, CTL_LO);
++
++	return (ctlhi & DWC_CTLH_BLOCK_TS_MASK) * (1 << (ctllo >> 4 & 7));
++}
++
++static void dwc_scan_descriptors(struct dw_dma *dw, struct dw_dma_chan *dwc)
++{
++	dma_addr_t llp;
++	struct dw_desc *desc, *_desc;
++	struct dw_desc *child;
++	u32 status_xfer;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	llp = channel_readl(dwc, LLP);
++	status_xfer = dma_readl(dw, RAW.XFER);
++
++	if (status_xfer & dwc->mask) {
++		/* Everything we've submitted is done */
++		dma_writel(dw, CLEAR.XFER, dwc->mask);
++
++		spin_unlock_irqrestore(&dwc->lock, flags);
++
++		dwc_complete_all(dw, dwc);
++		return;
++	}
++
++	if (list_empty(&dwc->active_list)) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return;
++	}
++
++	dev_vdbg(chan2dev(&dwc->chan), "%s: llp=%pad\n", __func__, &llp);
++
++	list_for_each_entry_safe(desc, _desc, &dwc->active_list, desc_node) {
++		/* Initial residue value */
++		desc->residue = desc->total_len;
++
++		/* Check first descriptors addr */
++		if (desc->txd.phys == DWC_LLP_LOC(llp)) {
++			spin_unlock_irqrestore(&dwc->lock, flags);
++			return;
++		}
++
++		/* Check first descriptors llp */
++		if (lli_read(desc, llp) == llp) {
++			/* This one is currently in progress */
++			desc->residue -= dwc_get_sent(dwc);
++			spin_unlock_irqrestore(&dwc->lock, flags);
++			return;
++		}
++
++		desc->residue -= desc->len;
++		list_for_each_entry(child, &desc->tx_list, desc_node) {
++			if (lli_read(child, llp) == llp) {
++				/* Currently in progress */
++				desc->residue -= dwc_get_sent(dwc);
++				spin_unlock_irqrestore(&dwc->lock, flags);
++				return;
++			}
++			desc->residue -= child->len;
++		}
++
++		/*
++		 * No descriptors so far seem to be in progress, i.e.
++		 * this one must be done.
++		 */
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		dwc_descriptor_complete(dwc, desc, true);
++		spin_lock_irqsave(&dwc->lock, flags);
++	}
++
++	dev_err(chan2dev(&dwc->chan),
++		"BUG: All descriptors done, but channel not idle!\n");
++
++	/* Try to continue after resetting the channel... */
++	dwc_chan_disable(dw, dwc);
++
++	dwc_dostart_first_queued(dwc);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
++static inline void dwc_dump_lli(struct dw_dma_chan *dwc, struct dw_desc *desc)
++{
++	dev_crit(chan2dev(&dwc->chan), "  desc: s0x%x d0x%x l0x%x c0x%x:%x\n",
++		 lli_read(desc, sar),
++		 lli_read(desc, dar),
++		 lli_read(desc, llp),
++		 lli_read(desc, ctlhi),
++		 lli_read(desc, ctllo));
++}
++
++static void dwc_handle_error(struct dw_dma *dw, struct dw_dma_chan *dwc)
++{
++	struct dw_desc *bad_desc;
++	struct dw_desc *child;
++	unsigned long flags;
++
++	dwc_scan_descriptors(dw, dwc);
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	/*
++	 * The descriptor currently at the head of the active list is
++	 * borked. Since we don't have any way to report errors, we'll
++	 * just have to scream loudly and try to carry on.
++	 */
++	if (list_empty(&dwc->active_list)) {
++		dma_writel(dw, CLEAR.ERROR, dwc->mask);
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		return;
++	}
++	bad_desc = dwc_first_active(dwc);
++	list_del_init(&bad_desc->desc_node);
++	if (!list_empty(&dwc->queue))
++		list_move(dwc->queue.next, dwc->active_list.prev);
++
++	/* Clear the error flag and try to restart the controller */
++	dma_writel(dw, CLEAR.ERROR, dwc->mask);
++	if (!list_empty(&dwc->active_list))
++		dwc_dostart(dwc, dwc_first_active(dwc));
++
++	/*
++	 * WARN may seem harsh, but since this only happens
++	 * when someone submits a bad physical address in a
++	 * descriptor, we should consider ourselves lucky that the
++	 * controller flagged an error instead of scribbling over
++	 * random memory locations.
++	 */
++	dev_WARN(chan2dev(&dwc->chan), "Bad descriptor submitted for DMA!\n"
++				       "  cookie: %d\n", bad_desc->txd.cookie);
++	dwc_dump_lli(dwc, bad_desc);
++	list_for_each_entry(child, &bad_desc->tx_list, desc_node)
++		dwc_dump_lli(dwc, child);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	/* Pretend the descriptor completed successfully */
++	dwc_descriptor_complete(dwc, bad_desc, true);
++}
++
++/* --------------------- Cyclic DMA API extensions -------------------- */
++
++dma_addr_t ark_dma_get_src_addr(struct dma_chan *chan)
++{
++	struct dw_dma_chan *dwc = to_dw_dma_chan(chan);
++
++	return channel_readl(dwc, SAR);
++}
++EXPORT_SYMBOL_GPL(ark_dma_get_src_addr);
++
++dma_addr_t ark_dma_get_dst_addr(struct dma_chan *chan)
++{
++	struct dw_dma_chan *dwc = to_dw_dma_chan(chan);
++
++	return channel_readl(dwc, DAR);
++}
++EXPORT_SYMBOL_GPL(ark_dma_get_dst_addr);
++
++/* Called with dwc->lock held and all DMAC interrupts disabled */
++static void dwc_handle_cyclic(struct dw_dma *dw, struct dw_dma_chan *dwc,
++		u32 status_block, u32 status_err, u32 status_xfer)
++{
++	unsigned long flags;
++
++	if (status_block & dwc->mask) {
++		void (*callback)(void *param);
++		void *callback_param;
++
++		dev_vdbg(chan2dev(&dwc->chan), "new cyclic period llp 0x%08x\n",
++				channel_readl(dwc, LLP));
++		dma_writel(dw, CLEAR.BLOCK, dwc->mask);
++
++		callback = dwc->cdesc->period_callback;
++		callback_param = dwc->cdesc->period_callback_param;
++
++		if (callback)
++			callback(callback_param);
++	}
++
++	/*
++	 * Error and transfer complete are highly unlikely, and will most
++	 * likely be due to a configuration error by the user.
++	 */
++	if (unlikely(status_err & dwc->mask) ||
++			unlikely(status_xfer & dwc->mask)) {
++		unsigned int i;
++
++		dev_err(chan2dev(&dwc->chan),
++			"cyclic DMA unexpected %s interrupt, stopping DMA transfer\n",
++			status_xfer ? "xfer" : "error");
++
++		spin_lock_irqsave(&dwc->lock, flags);
++
++		dwc_dump_chan_regs(dwc);
++
++		dwc_chan_disable(dw, dwc);
++
++		/* Make sure DMA does not restart by loading a new list */
++		channel_writel(dwc, LLP, 0);
++		channel_writel(dwc, CTL_LO, 0);
++		channel_writel(dwc, CTL_HI, 0);
++
++		dma_writel(dw, CLEAR.BLOCK, dwc->mask);
++		dma_writel(dw, CLEAR.ERROR, dwc->mask);
++		dma_writel(dw, CLEAR.XFER, dwc->mask);
++
++		for (i = 0; i < dwc->cdesc->periods; i++)
++			dwc_dump_lli(dwc, dwc->cdesc->desc[i]);
++
++		spin_unlock_irqrestore(&dwc->lock, flags);
++	}
++
++	/* Re-enable interrupts */
++	channel_set_bit(dw, MASK.BLOCK, dwc->mask);
++}
++
++/* ------------------------------------------------------------------------- */
++
++static void dw_dma_tasklet(struct tasklet_struct *t)
++{
++	struct dw_dma *dw = from_tasklet(dw, t, tasklet);
++	struct dw_dma_chan *dwc;
++	u32 status_block;
++	u32 status_xfer;
++	u32 status_err;
++	unsigned int i;
++
++	status_block = dma_readl(dw, RAW.BLOCK);
++	status_xfer = dma_readl(dw, RAW.XFER);
++	status_err = dma_readl(dw, RAW.ERROR);
++
++	dev_vdbg(dw->dma.dev, "%s: status_err=%x\n", __func__, status_err);
++
++	for (i = 0; i < dw->dma.chancnt; i++) {
++		dwc = &dw->chan[i];
++		if (test_bit(DW_DMA_IS_CYCLIC, &dwc->flags))
++			dwc_handle_cyclic(dw, dwc, status_block, status_err,
++					status_xfer);
++		else if (status_err & (1 << i))
++			dwc_handle_error(dw, dwc);
++		else if (status_xfer & (1 << i))
++			dwc_scan_descriptors(dw, dwc);
++	}
++
++	/* Re-enable interrupts */
++	channel_set_bit(dw, MASK.XFER, dw->all_chan_mask);
++	channel_set_bit(dw, MASK.ERROR, dw->all_chan_mask);
++}
++
++static irqreturn_t dw_dma_interrupt(int irq, void *dev_id)
++{
++	struct dw_dma *dw = dev_id;
++	u32 status;
++
++	/* Check if we have any interrupt from the DMAC which is not in use */
++	if (!dw->in_use)
++		return IRQ_NONE;
++
++	status = dma_readl(dw, STATUS_INT);
++	dev_vdbg(dw->dma.dev, "%s: status=0x%x\n", __func__, status);
++
++	/* Check if we have any interrupt from the DMAC */
++	if (!status)
++		return IRQ_NONE;
++
++	/*
++	 * Just disable the interrupts. We'll turn them back on in the
++	 * softirq handler.
++	 */
++	channel_clear_bit(dw, MASK.XFER, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.BLOCK, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.ERROR, dw->all_chan_mask);
++
++	status = dma_readl(dw, STATUS_INT);
++	if (status) {
++		dev_err(dw->dma.dev,
++			"BUG: Unexpected interrupts pending: 0x%x\n",
++			status);
++
++		/* Try to recover */
++		channel_clear_bit(dw, MASK.XFER, (1 << 8) - 1);
++		channel_clear_bit(dw, MASK.BLOCK, (1 << 8) - 1);
++		channel_clear_bit(dw, MASK.SRC_TRAN, (1 << 8) - 1);
++		channel_clear_bit(dw, MASK.DST_TRAN, (1 << 8) - 1);
++		channel_clear_bit(dw, MASK.ERROR, (1 << 8) - 1);
++	}
++
++	/*
++	 * High priority, so this runs before the network softirqs. With plain
++	 * tasklet_schedule(), Wi-Fi traffic could hold it back for more than a
++	 * sound period. The single RAW.BLOCK bit then merged several periods
++	 * into one callback, which was heard as stutter.
++	 */
++	tasklet_hi_schedule(&dw->tasklet);
++
++	return IRQ_HANDLED;
++}
++
++/*----------------------------------------------------------------------*/
++
++static struct dma_async_tx_descriptor *
++dwc_prep_slave_sg(struct dma_chan *chan, struct scatterlist *sgl,
++		unsigned int sg_len, enum dma_transfer_direction direction,
++		unsigned long flags, void *context)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(chan->device);
++	struct dma_slave_config	*sconfig = &dwc->dma_sconfig;
++	struct dw_desc		*prev;
++	struct dw_desc		*first;
++	u32			ctllo;
++	u8			m_master = dwc->dws.m_master;
++	u8			lms = DWC_LLP_LMS(m_master);
++	dma_addr_t		reg;
++	unsigned int		reg_width;
++	unsigned int		mem_width;
++	unsigned int		data_width = dw->pdata.data_width[m_master];
++	unsigned int		i;
++	struct scatterlist	*sg;
++	size_t			total_len = 0;
++
++	dev_vdbg(chan2dev(chan), "%s\n", __func__);
++
++	if (unlikely(!is_slave_direction(direction) || !sg_len))
++		return NULL;
++
++	dwc->direction = direction;
++
++	prev = first = NULL;
++
++	switch (direction) {
++	case DMA_MEM_TO_DEV:
++		reg_width = __ffs(sconfig->dst_addr_width);
++		reg = sconfig->dst_addr;
++		ctllo = (dwc_default_ctllo(dwc)
++				| DWC_CTLL_DST_WIDTH(reg_width)
++				| DWC_CTLL_DST_FIX
++				| DWC_CTLL_SRC_INC);
++
++		ctllo |= sconfig->device_fc ? DWC_CTLL_FC(DW_DMA_FC_P_M2P) :
++			DWC_CTLL_FC(DW_DMA_FC_D_M2P);
++
++		for_each_sg(sgl, sg, sg_len, i) {
++			struct dw_desc	*desc;
++			u32		len, dlen, mem;
++
++			mem = sg_dma_address(sg);
++			len = sg_dma_len(sg);
++
++			mem_width = __ffs(data_width | mem | len);
++
++slave_sg_todev_fill_desc:
++			desc = dwc_desc_get(dwc);
++			if (!desc)
++				goto err_desc_get;
++
++			lli_write(desc, sar, mem);
++			lli_write(desc, dar, reg);
++			lli_write(desc, ctllo, ctllo | DWC_CTLL_SRC_WIDTH(mem_width));
++			if ((len >> mem_width) > dwc->block_size) {
++				dlen = dwc->block_size << mem_width;
++				mem += dlen;
++				len -= dlen;
++			} else {
++				dlen = len;
++				len = 0;
++			}
++
++			lli_write(desc, ctlhi, dlen >> mem_width);
++			desc->len = dlen;
++
++			if (!first) {
++				first = desc;
++			} else {
++				lli_write(prev, llp, desc->txd.phys | lms);
++				list_add_tail(&desc->desc_node, &first->tx_list);
++			}
++			prev = desc;
++			total_len += dlen;
++
++			if (len)
++				goto slave_sg_todev_fill_desc;
++		}
++		break;
++	case DMA_DEV_TO_MEM:
++		reg_width = __ffs(sconfig->src_addr_width);
++		reg = sconfig->src_addr;
++		ctllo = (dwc_default_ctllo(dwc)
++				| DWC_CTLL_SRC_WIDTH(reg_width)
++				| DWC_CTLL_DST_INC
++				| DWC_CTLL_SRC_FIX);
++
++		ctllo |= sconfig->device_fc ? DWC_CTLL_FC(DW_DMA_FC_P_P2M) :
++			DWC_CTLL_FC(DW_DMA_FC_D_P2M);
++
++		for_each_sg(sgl, sg, sg_len, i) {
++			struct dw_desc	*desc;
++			u32		len, dlen, mem;
++
++			mem = sg_dma_address(sg);
++			len = sg_dma_len(sg);
++
++			mem_width = __ffs(data_width | mem | len);
++
++slave_sg_fromdev_fill_desc:
++			desc = dwc_desc_get(dwc);
++			if (!desc)
++				goto err_desc_get;
++
++			lli_write(desc, sar, reg);
++			lli_write(desc, dar, mem);
++			lli_write(desc, ctllo, ctllo | DWC_CTLL_DST_WIDTH(mem_width));
++			if ((len >> reg_width) > dwc->block_size) {
++				dlen = dwc->block_size << reg_width;
++				mem += dlen;
++				len -= dlen;
++			} else {
++				dlen = len;
++				len = 0;
++			}
++			lli_write(desc, ctlhi, dlen >> reg_width);
++			desc->len = dlen;
++
++			if (!first) {
++				first = desc;
++			} else {
++				lli_write(prev, llp, desc->txd.phys | lms);
++				list_add_tail(&desc->desc_node, &first->tx_list);
++			}
++			prev = desc;
++			total_len += dlen;
++
++			if (len)
++				goto slave_sg_fromdev_fill_desc;
++		}
++		break;
++	default:
++		return NULL;
++	}
++
++	if (flags & DMA_PREP_INTERRUPT)
++		/* Trigger interrupt after last block */
++		lli_set(prev, ctllo, DWC_CTLL_INT_EN);
++
++	prev->lli.llp = 0;
++	lli_clear(prev, ctllo, DWC_CTLL_LLP_D_EN | DWC_CTLL_LLP_S_EN);
++	first->total_len = total_len;
++
++	return &first->txd;
++
++err_desc_get:
++	dev_err(chan2dev(chan),
++		"not enough descriptors available. Direction %d\n", direction);
++	dwc_desc_put(dwc, first);
++	return NULL;
++}
++
++static bool dwc_filter(struct dma_chan *chan, void *param)
++{
++	struct dw_dma_chan *dwc = to_dw_dma_chan(chan);
++	struct dw_dma_slave *dws = param;
++
++	if (dws->dma_dev != chan->device->dev)
++		return false;
++
++	/* We have to copy data since dws can be temporary storage */
++	dwc->dws = *dws;
++
++	return true;
++}
++
++/*
++ * Fix sconfig's burst size according to dw_dmac. We need to convert them as:
++ * 1 -> 0, 4 -> 1, 8 -> 2, 16 -> 3.
++ *
++ * NOTE: burst size 2 is not supported by controller.
++ *
++ * This can be done by finding least significant bit set: n & (n - 1)
++ */
++static inline void convert_burst(u32 *maxburst)
++{
++	if (*maxburst > 1)
++		*maxburst = fls(*maxburst) - 2;
++	else
++		*maxburst = 0;
++}
++
++static int dwc_config(struct dma_chan *chan, struct dma_slave_config *sconfig)
++{
++	struct dw_dma_chan *dwc = to_dw_dma_chan(chan);
++
++	/* Check if chan will be configured for slave transfers */
++	if (!is_slave_direction(sconfig->direction))
++		return -EINVAL;
++
++	memcpy(&dwc->dma_sconfig, sconfig, sizeof(*sconfig));
++	dwc->direction = sconfig->direction;
++
++	convert_burst(&dwc->dma_sconfig.src_maxburst);
++	convert_burst(&dwc->dma_sconfig.dst_maxburst);
++
++	return 0;
++}
++
++static int dwc_pause(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	unsigned long		flags;
++	unsigned int		count = 20;	/* timeout iterations */
++	u32			cfglo;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	cfglo = channel_readl(dwc, CFG_LO);
++	channel_writel(dwc, CFG_LO, cfglo | DWC_CFGL_CH_SUSP);
++	while (!(channel_readl(dwc, CFG_LO) & DWC_CFGL_FIFO_EMPTY) && count--)
++		udelay(2);
++
++	set_bit(DW_DMA_IS_PAUSED, &dwc->flags);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	return 0;
++}
++
++static inline void dwc_chan_resume(struct dw_dma_chan *dwc)
++{
++	u32 cfglo = channel_readl(dwc, CFG_LO);
++
++	channel_writel(dwc, CFG_LO, cfglo & ~DWC_CFGL_CH_SUSP);
++
++	clear_bit(DW_DMA_IS_PAUSED, &dwc->flags);
++}
++
++static int dwc_resume(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	unsigned long		flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	if (test_bit(DW_DMA_IS_PAUSED, &dwc->flags))
++		dwc_chan_resume(dwc);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	return 0;
++}
++
++static int dwc_terminate_all(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(chan->device);
++	struct dw_desc		*desc, *_desc;
++	unsigned long		flags;
++	LIST_HEAD(list);
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	dwc_chan_disable(dw, dwc);
++
++	dwc_chan_resume(dwc);
++
++	/* active_list entries will end up before queued entries */
++	list_splice_init(&dwc->queue, &list);
++	list_splice_init(&dwc->active_list, &list);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	/* Flush all pending and queued descriptors */
++	list_for_each_entry_safe(desc, _desc, &list, desc_node)
++		dwc_descriptor_complete(dwc, desc, false);
++
++	return 0;
++}
++
++static struct dw_desc *dwc_find_desc(struct dw_dma_chan *dwc, dma_cookie_t c)
++{
++	struct dw_desc *desc;
++
++	list_for_each_entry(desc, &dwc->active_list, desc_node)
++		if (desc->txd.cookie == c)
++			return desc;
++
++	return NULL;
++}
++
++static u32 dwc_get_residue(struct dw_dma_chan *dwc, dma_cookie_t cookie)
++{
++	struct dw_desc *desc;
++	unsigned long flags;
++	u32 residue;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	desc = dwc_find_desc(dwc, cookie);
++	if (desc) {
++		if (desc == dwc_first_active(dwc))
++			residue = desc->residue;
++		else
++			residue = desc->total_len;
++	} else {
++		residue = 0;
++	}
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	return residue;
++}
++
++static enum dma_status
++dwc_tx_status(struct dma_chan *chan,
++	      dma_cookie_t cookie,
++	      struct dma_tx_state *txstate)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	enum dma_status		ret;
++
++	ret = dma_cookie_status(chan, cookie, txstate);
++	if (ret == DMA_COMPLETE)
++		return ret;
++
++	dwc_scan_descriptors(to_dw_dma(chan->device), dwc);
++
++	ret = dma_cookie_status(chan, cookie, txstate);
++	if (ret == DMA_COMPLETE)
++		return ret;
++
++	dma_set_residue(txstate, dwc_get_residue(dwc, cookie));
++
++	if (test_bit(DW_DMA_IS_PAUSED, &dwc->flags) && ret == DMA_IN_PROGRESS)
++		return DMA_PAUSED;
++
++	return ret;
++}
++
++static void dwc_issue_pending(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	unsigned long		flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (list_empty(&dwc->active_list))
++		dwc_dostart_first_queued(dwc);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++
++/*----------------------------------------------------------------------*/
++
++static void dw_dma_off(struct dw_dma *dw)
++{
++	unsigned int i;
++
++	dma_writel(dw, CFG, 0);
++
++	channel_clear_bit(dw, MASK.XFER, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.BLOCK, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.SRC_TRAN, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.DST_TRAN, dw->all_chan_mask);
++	channel_clear_bit(dw, MASK.ERROR, dw->all_chan_mask);
++
++	while (dma_readl(dw, CFG) & DW_CFG_DMA_EN)
++		cpu_relax();
++
++	for (i = 0; i < dw->dma.chancnt; i++)
++		clear_bit(DW_DMA_IS_INITIALIZED, &dw->chan[i].flags);
++}
++
++static void dw_dma_on(struct dw_dma *dw)
++{
++	dma_writel(dw, CFG, DW_CFG_DMA_EN);
++}
++
++static int dwc_alloc_chan_resources(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(chan->device);
++
++	dev_vdbg(chan2dev(chan), "%s\n", __func__);
++
++	/* ASSERT:  channel is idle */
++	if (dma_readl(dw, CH_EN) & dwc->mask) {
++		dev_dbg(chan2dev(chan), "DMA channel not idle?\n");
++		return -EIO;
++	}
++
++	dma_cookie_init(chan);
++
++	/*
++	 * NOTE: some controllers may have additional features that we
++	 * need to initialize here, like "scatter-gather" (which
++	 * doesn't mean what you think it means), and status writeback.
++	 */
++
++	/* Enable controller here if needed */
++	if (!dw->in_use)
++		dw_dma_on(dw);
++	dw->in_use |= dwc->mask;
++
++	return 0;
++}
++
++static void dwc_free_chan_resources(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(chan->device);
++	unsigned long		flags;
++
++	dev_dbg(chan2dev(chan), "%s: descs allocated=%u\n", __func__,
++			dwc->descs_allocated);
++
++	/* ASSERT:  channel is idle */
++	BUG_ON(!list_empty(&dwc->active_list));
++	BUG_ON(!list_empty(&dwc->queue));
++	BUG_ON(dma_readl(to_dw_dma(chan->device), CH_EN) & dwc->mask);
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	/* Clear custom channel configuration */
++	memset(&dwc->dws, 0, sizeof(struct dw_dma_slave));
++
++	clear_bit(DW_DMA_IS_INITIALIZED, &dwc->flags);
++
++	/* Disable interrupts */
++	channel_clear_bit(dw, MASK.XFER, dwc->mask);
++	channel_clear_bit(dw, MASK.BLOCK, dwc->mask);
++	channel_clear_bit(dw, MASK.ERROR, dwc->mask);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	/* Disable controller in case it was a last user */
++	dw->in_use &= ~dwc->mask;
++	if (!dw->in_use)
++		dw_dma_off(dw);
++
++	dev_vdbg(chan2dev(chan), "%s: done\n", __func__);
++}
++
++/* --------------------- Cyclic DMA API extensions -------------------- */
++
++/**
++ * ark_dma_cyclic_start - start the cyclic DMA transfer
++ * @chan: the DMA channel to start
++ *
++ * Must be called with soft interrupts disabled. Returns zero on success or
++ * -errno on failure.
++ */
++int ark_dma_cyclic_start(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(chan->device);
++	unsigned long		flags;
++
++	if (!test_bit(DW_DMA_IS_CYCLIC, &dwc->flags)) {
++		dev_err(chan2dev(&dwc->chan), "missing prep for cyclic DMA\n");
++		return -ENODEV;
++	}
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	/* Enable interrupts to perform cyclic transfer */
++	channel_set_bit(dw, MASK.BLOCK, dwc->mask);
++
++	dwc_dostart(dwc, dwc->cdesc->desc[0]);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	return 0;
++}
++EXPORT_SYMBOL_GPL(ark_dma_cyclic_start);
++
++/**
++ * ark_dma_cyclic_stop - stop the cyclic DMA transfer
++ * @chan: the DMA channel to stop
++ *
++ * Must be called with soft interrupts disabled.
++ */
++void ark_dma_cyclic_stop(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(dwc->chan.device);
++	unsigned long		flags;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	dwc_chan_disable(dw, dwc);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++}
++EXPORT_SYMBOL_GPL(ark_dma_cyclic_stop);
++
++/**
++ * ark_dma_cyclic_prep - prepare the cyclic DMA transfer
++ * @chan: the DMA channel to prepare
++ * @buf_addr: physical DMA address where the buffer starts
++ * @buf_len: total number of bytes for the entire buffer
++ * @period_len: number of bytes for each period
++ * @direction: transfer direction, to or from device
++ * @callback: called in softirq context at the end of each period
++ * @param: argument for @callback
++ *
++ * Must be called before trying to start the transfer. Returns zero on success
++ * or -errno on failure.
++ */
++int ark_dma_cyclic_prep(struct dma_chan *chan, dma_addr_t buf_addr,
++			size_t buf_len, size_t period_len,
++			enum dma_transfer_direction direction,
++			void (*callback)(void *param), void *param)
++{
++	struct dw_dma_chan		*dwc = to_dw_dma_chan(chan);
++	struct dma_slave_config		*sconfig = &dwc->dma_sconfig;
++	struct dw_cyclic_desc		*cdesc;
++	struct dw_desc			*desc;
++	struct dw_desc			*last = NULL;
++	u8				lms = DWC_LLP_LMS(dwc->dws.m_master);
++	unsigned long			was_cyclic;
++	unsigned int			reg_width;
++	unsigned int			periods;
++	unsigned int			i;
++	unsigned long			flags;
++	int				ret;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++	if (!list_empty(&dwc->queue) || !list_empty(&dwc->active_list)) {
++		spin_unlock_irqrestore(&dwc->lock, flags);
++		dev_dbg(chan2dev(&dwc->chan),
++				"queue and/or active list are not empty\n");
++		return -EBUSY;
++	}
++
++	was_cyclic = test_and_set_bit(DW_DMA_IS_CYCLIC, &dwc->flags);
++	spin_unlock_irqrestore(&dwc->lock, flags);
++	if (was_cyclic) {
++		dev_dbg(chan2dev(&dwc->chan),
++				"channel already prepared for cyclic DMA\n");
++		return -EBUSY;
++	}
++
++	ret = -EINVAL;
++
++	if (unlikely(!is_slave_direction(direction)))
++		goto out_err;
++
++	dwc->direction = direction;
++
++	if (direction == DMA_MEM_TO_DEV)
++		reg_width = __ffs(sconfig->dst_addr_width);
++	else
++		reg_width = __ffs(sconfig->src_addr_width);
++
++	periods = buf_len / period_len;
++
++	/* Check for too big/unaligned periods and unaligned DMA buffer. */
++	if (period_len > (dwc->block_size << reg_width))
++		goto out_err;
++	if (unlikely(period_len & ((1 << reg_width) - 1)))
++		goto out_err;
++	if (unlikely(buf_addr & ((1 << reg_width) - 1)))
++		goto out_err;
++
++	ret = -ENOMEM;
++
++	cdesc = kzalloc(sizeof(*cdesc), GFP_KERNEL);
++	if (!cdesc)
++		goto out_err;
++
++	cdesc->desc = kcalloc(periods, sizeof(*cdesc->desc), GFP_KERNEL);
++	if (!cdesc->desc)
++		goto out_err_alloc;
++
++	for (i = 0; i < periods; i++) {
++		desc = dwc_desc_get(dwc);
++		if (!desc)
++			goto out_err_desc_get;
++
++		switch (direction) {
++		case DMA_MEM_TO_DEV:
++			lli_write(desc, dar, sconfig->dst_addr);
++			lli_write(desc, sar, buf_addr + period_len * i);
++			lli_write(desc, ctllo, (dwc_default_ctllo(dwc)
++				| DWC_CTLL_DST_WIDTH(reg_width)
++				| DWC_CTLL_SRC_WIDTH(reg_width)
++				| DWC_CTLL_DST_FIX
++				| DWC_CTLL_SRC_INC
++				| DWC_CTLL_INT_EN));
++
++			lli_set(desc, ctllo, sconfig->device_fc ?
++					DWC_CTLL_FC(DW_DMA_FC_P_M2P) :
++					DWC_CTLL_FC(DW_DMA_FC_D_M2P));
++
++			break;
++		case DMA_DEV_TO_MEM:
++			lli_write(desc, dar, buf_addr + period_len * i);
++			lli_write(desc, sar, sconfig->src_addr);
++			lli_write(desc, ctllo, (dwc_default_ctllo(dwc)
++				| DWC_CTLL_SRC_WIDTH(reg_width)
++				| DWC_CTLL_DST_WIDTH(reg_width)
++				| DWC_CTLL_DST_INC
++				| DWC_CTLL_SRC_FIX
++				| DWC_CTLL_INT_EN));
++
++			lli_set(desc, ctllo, sconfig->device_fc ?
++					DWC_CTLL_FC(DW_DMA_FC_P_P2M) :
++					DWC_CTLL_FC(DW_DMA_FC_D_P2M));
++
++			break;
++		default:
++			break;
++		}
++
++		lli_write(desc, ctlhi, period_len >> reg_width);
++		cdesc->desc[i] = desc;
++
++		if (last)
++			lli_write(last, llp, desc->txd.phys | lms);
++
++		last = desc;
++	}
++
++	/* Let's make a cyclic list */
++	lli_write(last, llp, cdesc->desc[0]->txd.phys | lms);
++
++	dev_dbg(chan2dev(&dwc->chan),
++			"cyclic prepared buf %pad len %zu period %zu periods %d\n",
++			&buf_addr, buf_len, period_len, periods);
++
++	cdesc->periods = periods;
++	cdesc->period_callback = callback;
++	cdesc->period_callback_param = param;
++	dwc->cdesc = cdesc;
++
++	return 0;
++
++out_err_desc_get:
++	while (i--)
++		dwc_desc_put(dwc, cdesc->desc[i]);
++	kfree(cdesc->desc);
++out_err_alloc:
++	kfree(cdesc);
++out_err:
++	clear_bit(DW_DMA_IS_CYCLIC, &dwc->flags);
++	return ret;
++}
++EXPORT_SYMBOL_GPL(ark_dma_cyclic_prep);
++
++/**
++ * ark_dma_cyclic_free - free a prepared cyclic DMA transfer
++ * @chan: the DMA channel to free
++ */
++void ark_dma_cyclic_free(struct dma_chan *chan)
++{
++	struct dw_dma_chan	*dwc = to_dw_dma_chan(chan);
++	struct dw_dma		*dw = to_dw_dma(dwc->chan.device);
++	struct dw_cyclic_desc	*cdesc = dwc->cdesc;
++	unsigned int		i;
++	unsigned long		flags;
++
++	dev_dbg(chan2dev(&dwc->chan), "%s\n", __func__);
++
++	if (!cdesc)
++		return;
++
++	spin_lock_irqsave(&dwc->lock, flags);
++
++	dwc_chan_disable(dw, dwc);
++
++	dma_writel(dw, CLEAR.BLOCK, dwc->mask);
++	dma_writel(dw, CLEAR.ERROR, dwc->mask);
++	dma_writel(dw, CLEAR.XFER, dwc->mask);
++
++	spin_unlock_irqrestore(&dwc->lock, flags);
++
++	for (i = 0; i < cdesc->periods; i++)
++		dwc_desc_put(dwc, cdesc->desc[i]);
++
++	kfree(cdesc->desc);
++	kfree(cdesc);
++
++	dwc->cdesc = NULL;
++
++	clear_bit(DW_DMA_IS_CYCLIC, &dwc->flags);
++}
++EXPORT_SYMBOL_GPL(ark_dma_cyclic_free);
++
++/*----------------------------------------------------------------------*/
++
++static struct dma_chan *dw_dma_of_xlate(struct of_phandle_args *dma_spec,
++					struct of_dma *ofdma)
++{
++	struct dw_dma *dw = ofdma->of_dma_data;
++	struct dw_dma_slave slave = {
++		.dma_dev = dw->dma.dev,
++	};
++	dma_cap_mask_t cap;
++
++	if (dma_spec->args_count != 3)
++		return NULL;
++
++	slave.req_id = dma_spec->args[0];
++	slave.m_master = dma_spec->args[1];
++	slave.p_master = dma_spec->args[2];
++
++	if (WARN_ON(slave.req_id >= DW_DMA_MAX_NR_REQUESTS ||
++		    slave.m_master >= dw->pdata.nr_masters ||
++		    slave.p_master >= dw->pdata.nr_masters))
++		return NULL;
++
++	dma_cap_zero(cap);
++	dma_cap_set(DMA_SLAVE, cap);
++
++	return dma_request_channel(cap, dwc_filter, &slave);
++}
++
++static int dw_dma_parse_dt(struct device *dev,
++			   struct dw_dma_platform_data *pdata)
++{
++	struct device_node *np = dev->of_node;
++	u32 arr[DW_DMA_MAX_NR_MASTERS];
++	u32 tmp;
++
++	if (of_property_read_u32(np, "dma-masters", &pdata->nr_masters) ||
++	    pdata->nr_masters < 1 || pdata->nr_masters > DW_DMA_MAX_NR_MASTERS)
++		return -EINVAL;
++
++	if (of_property_read_u32(np, "dma-channels", &pdata->nr_channels) ||
++	    pdata->nr_channels < 1 ||
++	    pdata->nr_channels > DW_DMA_MAX_NR_CHANNELS)
++		return -EINVAL;
++
++	if (of_property_read_u32(np, "block_size", &pdata->block_size) ||
++	    of_property_read_u32_array(np, "data-width", arr, pdata->nr_masters))
++		return -EINVAL;
++
++	for (tmp = 0; tmp < pdata->nr_masters; tmp++)
++		pdata->data_width[tmp] = arr[tmp];
++
++	/* Both default to 0, ascending */
++	of_property_read_u32(np, "chan_allocation_order",
++			     &pdata->chan_allocation_order);
++	of_property_read_u32(np, "chan_priority", &pdata->chan_priority);
++
++	return 0;
++}
++
++static int dw_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct dw_dma *dw;
++	unsigned int i;
++	int err;
++
++	dw = devm_kzalloc(dev, sizeof(*dw), GFP_KERNEL);
++	if (!dw)
++		return -ENOMEM;
++
++	dw->irq = platform_get_irq(pdev, 0);
++	if (dw->irq < 0)
++		return dw->irq;
++
++	dw->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(dw->regs))
++		return PTR_ERR(dw->regs);
++
++	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (err)
++		return err;
++
++	err = dw_dma_parse_dt(dev, &dw->pdata);
++	if (err)
++		return dev_err_probe(dev, err, "missing or bad DT properties\n");
++
++	dw->chan = devm_kcalloc(dev, dw->pdata.nr_channels, sizeof(*dw->chan),
++				GFP_KERNEL);
++	if (!dw->chan)
++		return -ENOMEM;
++
++	dw->clk = devm_clk_get(dev, "hclk");
++	if (IS_ERR(dw->clk))
++		return PTR_ERR(dw->clk);
++
++	err = clk_prepare_enable(dw->clk);
++	if (err)
++		return err;
++
++	/* Calculate all channel mask before DMA setup */
++	dw->all_chan_mask = (1 << dw->pdata.nr_channels) - 1;
++
++	/*
++	 * The controller is deliberately not switched off here: the boot loader
++	 * may still be playing sound through it.
++	 */
++
++	/* Create a pool of consistent memory blocks for hardware descriptors */
++	dw->desc_pool = dmam_pool_create("dw_dmac_desc_pool", dev,
++					 sizeof(struct dw_desc), 4, 0);
++	if (!dw->desc_pool) {
++		err = -ENOMEM;
++		goto err_clk;
++	}
++
++	tasklet_setup(&dw->tasklet, dw_dma_tasklet);
++
++	err = request_irq(dw->irq, dw_dma_interrupt, IRQF_SHARED, DRV_NAME, dw);
++	if (err)
++		goto err_clk;
++
++	INIT_LIST_HEAD(&dw->dma.channels);
++	for (i = 0; i < dw->pdata.nr_channels; i++) {
++		struct dw_dma_chan	*dwc = &dw->chan[i];
++
++		dwc->chan.device = &dw->dma;
++		dma_cookie_init(&dwc->chan);
++		if (dw->pdata.chan_allocation_order == CHAN_ALLOCATION_ASCENDING)
++			list_add_tail(&dwc->chan.device_node,
++				      &dw->dma.channels);
++		else
++			list_add(&dwc->chan.device_node, &dw->dma.channels);
++
++		/* 7 is highest priority & 0 is lowest. */
++		if (dw->pdata.chan_priority == CHAN_PRIORITY_ASCENDING)
++			dwc->priority = dw->pdata.nr_channels - i - 1;
++		else
++			dwc->priority = i;
++
++		dwc->ch_regs = &__dw_regs(dw)->CHAN[i];
++		spin_lock_init(&dwc->lock);
++		dwc->mask = 1 << i;
++
++		INIT_LIST_HEAD(&dwc->active_list);
++		INIT_LIST_HEAD(&dwc->queue);
++
++		/* Channel 0 may be in use by the boot loader */
++		if (i != 0)
++			channel_clear_bit(dw, CH_EN, dwc->mask);
++
++		dwc->direction = DMA_TRANS_NONE;
++		dwc->block_size = dw->pdata.block_size;
++	}
++
++	/* Clear all interrupts on all channels. */
++	dma_writel(dw, CLEAR.XFER, dw->all_chan_mask);
++	dma_writel(dw, CLEAR.BLOCK, dw->all_chan_mask);
++	dma_writel(dw, CLEAR.SRC_TRAN, dw->all_chan_mask);
++	dma_writel(dw, CLEAR.DST_TRAN, dw->all_chan_mask);
++	dma_writel(dw, CLEAR.ERROR, dw->all_chan_mask);
++
++	/*
++	 * DMA_CYCLIC isn't offered: sound uses the ark_dma_cyclic_*() functions
++	 * directly, see include/linux/dma/ark-dma.h.
++	 */
++	dma_cap_set(DMA_SLAVE, dw->dma.cap_mask);
++
++	dw->dma.dev = dev;
++	dw->dma.device_alloc_chan_resources = dwc_alloc_chan_resources;
++	dw->dma.device_free_chan_resources = dwc_free_chan_resources;
++
++	dw->dma.device_prep_slave_sg = dwc_prep_slave_sg;
++
++	dw->dma.device_config = dwc_config;
++	dw->dma.device_pause = dwc_pause;
++	dw->dma.device_resume = dwc_resume;
++	dw->dma.device_terminate_all = dwc_terminate_all;
++
++	dw->dma.device_tx_status = dwc_tx_status;
++	dw->dma.device_issue_pending = dwc_issue_pending;
++
++	/* DMA capabilities */
++	dw->dma.src_addr_widths = DW_DMA_BUSWIDTHS;
++	dw->dma.dst_addr_widths = DW_DMA_BUSWIDTHS;
++	dw->dma.directions = BIT(DMA_DEV_TO_MEM) | BIT(DMA_MEM_TO_DEV);
++	dw->dma.residue_granularity = DMA_RESIDUE_GRANULARITY_BURST;
++
++	platform_set_drvdata(pdev, dw);
++
++	err = dma_async_device_register(&dw->dma);
++	if (err)
++		goto err_irq;
++
++	err = of_dma_controller_register(dev->of_node, dw_dma_of_xlate, dw);
++	if (err)
++		goto err_dma;
++
++	dev_info(dev, "Arkmicro DMA Controller, %u channels\n",
++		 dw->pdata.nr_channels);
++
++	return 0;
++
++err_dma:
++	dma_async_device_unregister(&dw->dma);
++err_irq:
++	free_irq(dw->irq, dw);
++	tasklet_kill(&dw->tasklet);
++err_clk:
++	clk_disable_unprepare(dw->clk);
++	return err;
++}
++
++static void dw_remove(struct platform_device *pdev)
++{
++	struct dw_dma *dw = platform_get_drvdata(pdev);
++	unsigned int i;
++
++	of_dma_controller_free(pdev->dev.of_node);
++
++	dw_dma_off(dw);
++	dma_async_device_unregister(&dw->dma);
++
++	free_irq(dw->irq, dw);
++	tasklet_kill(&dw->tasklet);
++
++	for (i = 0; i < dw->pdata.nr_channels; i++)
++		channel_clear_bit(dw, CH_EN, dw->chan[i].mask);
++
++	clk_disable_unprepare(dw->clk);
++}
++
++static void dw_shutdown(struct platform_device *pdev)
++{
++	struct dw_dma *dw = platform_get_drvdata(pdev);
++
++	dw_dma_off(dw);
++	clk_disable_unprepare(dw->clk);
++}
++
++static const struct of_device_id dw_dma_of_id_table[] = {
++	{ .compatible = "arkmicro,ark-dma" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, dw_dma_of_id_table);
++
++static int dw_suspend_late(struct device *dev)
++{
++	struct dw_dma *dw = dev_get_drvdata(dev);
++
++	dw_dma_off(dw);
++	clk_disable_unprepare(dw->clk);
++
++	return 0;
++}
++
++static int dw_resume_early(struct device *dev)
++{
++	struct dw_dma *dw = dev_get_drvdata(dev);
++	int ret;
++
++	ret = clk_prepare_enable(dw->clk);
++	if (ret)
++		return ret;
++
++	dw_dma_on(dw);
++
++	return 0;
++}
++
++static const struct dev_pm_ops dw_dev_pm_ops = {
++	LATE_SYSTEM_SLEEP_PM_OPS(dw_suspend_late, dw_resume_early)
++};
++
++static struct platform_driver dw_driver = {
++	.probe		= dw_probe,
++	.remove		= dw_remove,
++	.shutdown	= dw_shutdown,
++	.driver = {
++		.name	= DRV_NAME,
++		.pm	= pm_sleep_ptr(&dw_dev_pm_ops),
++		.of_match_table = dw_dma_of_id_table,
++	},
++};
++
++static int __init dw_init(void)
++{
++	return platform_driver_register(&dw_driver);
++}
++subsys_initcall(dw_init);
++
++static void __exit dw_exit(void)
++{
++	platform_driver_unregister(&dw_driver);
++}
++module_exit(dw_exit);
++
++MODULE_AUTHOR("Sim");
++MODULE_DESCRIPTION("Arkmicro DMA driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/dma/ark-dma.h b/drivers/dma/ark-dma.h
+new file mode 100644
+index 000000000..fb4ce99ac
+--- /dev/null
++++ b/drivers/dma/ark-dma.h
+@@ -0,0 +1,370 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Private definitions of the Arkmicro DMA controller driver, derived from
++ * drivers/dma/dw/regs.h:
++ *
++ * Copyright (C) 2005-2007 Atmel Corporation
++ * Copyright (C) 2010-2011 ST Microelectronics
++ * Copyright (C) 2016 Intel Corporation
++ */
++#ifndef _ARK_DMA_PRIV_H
++#define _ARK_DMA_PRIV_H
++
++#include <linux/clk.h>
++#include <linux/device.h>
++#include <linux/dmaengine.h>
++#include <linux/interrupt.h>
++
++#define DW_DMA_MAX_NR_MASTERS	4
++
++/**
++ * struct dw_dma_slave - Controller-specific information about a slave
++ *
++ * @dma_dev:	required DMA master device
++ * @req_id:	request line, for the source or the destination
++ * @m_master:	memory master for transfers on allocated channel
++ * @p_master:	peripheral master for transfers on allocated channel
++ */
++struct dw_dma_slave {
++	struct device		*dma_dev;
++	u8			req_id;
++	u8			m_master;
++	u8			p_master;
++};
++
++/**
++ * struct dw_dma_platform_data - Controller configuration, from the device tree
++ * @nr_channels: Number of channels supported by hardware (max 8)
++ * @chan_allocation_order: Allocate channels starting from 0 or 7
++ * @chan_priority: Set channel priority increasing from 0 to 7 or 7 to 0.
++ * @block_size: Maximum block size supported by the controller
++ * @nr_masters: Number of AHB masters supported by the controller
++ * @data_width: Maximum data width supported by hardware per AHB master
++ *		(in bytes, power of 2)
++ */
++struct dw_dma_platform_data {
++	u32		nr_channels;
++#define CHAN_ALLOCATION_ASCENDING	0	/* zero to seven */
++#define CHAN_ALLOCATION_DESCENDING	1	/* seven to zero */
++	u32		chan_allocation_order;
++#define CHAN_PRIORITY_ASCENDING		0	/* chan0 highest */
++#define CHAN_PRIORITY_DESCENDING	1	/* chan7 highest */
++	u32		chan_priority;
++	u32		block_size;
++	u32		nr_masters;
++	u8		data_width[DW_DMA_MAX_NR_MASTERS];
++};
++
++struct dw_desc;
++
++struct dw_cyclic_desc {
++	struct dw_desc	**desc;
++	unsigned long	periods;
++	void		(*period_callback)(void *param);
++	void		*period_callback_param;
++};
++
++#define DW_DMA_MAX_NR_CHANNELS	8
++#define DW_DMA_MAX_NR_REQUESTS	32
++
++/* flow controller */
++enum dw_dma_fc {
++	DW_DMA_FC_D_M2M,
++	DW_DMA_FC_D_M2P,
++	DW_DMA_FC_D_P2M,
++	DW_DMA_FC_D_P2P,
++	DW_DMA_FC_P_P2M,
++	DW_DMA_FC_SP_P2P,
++	DW_DMA_FC_P_M2P,
++	DW_DMA_FC_DP_P2P,
++};
++
++/*
++ * Redefine this macro to handle differences between 32- and 64-bit
++ * addressing, big vs. little endian, etc.
++ */
++#define DW_REG(name)		u32 name; u32 __pad_##name
++
++/* Hardware register definitions. */
++struct dw_dma_chan_regs {
++	DW_REG(SAR);		/* Source Address Register */
++	DW_REG(DAR);		/* Destination Address Register */
++	DW_REG(LLP);		/* Linked List Pointer */
++	u32	CTL_LO;		/* Control Register Low */
++	u32	CTL_HI;		/* Control Register High */
++	DW_REG(SSTAT);
++	DW_REG(DSTAT);
++	DW_REG(SSTATAR);
++	DW_REG(DSTATAR);
++	u32	CFG_LO;		/* Configuration Register Low */
++	u32	CFG_HI;		/* Configuration Register High */
++	DW_REG(SGR);
++	DW_REG(DSR);
++};
++
++struct dw_dma_irq_regs {
++	DW_REG(XFER);
++	DW_REG(BLOCK);
++	DW_REG(SRC_TRAN);
++	DW_REG(DST_TRAN);
++	DW_REG(ERROR);
++};
++
++struct dw_dma_regs {
++	/* per-channel registers */
++	struct dw_dma_chan_regs	CHAN[DW_DMA_MAX_NR_CHANNELS];
++
++	/* irq handling */
++	struct dw_dma_irq_regs	RAW;		/* r */
++	struct dw_dma_irq_regs	STATUS;		/* r (raw & mask) */
++	struct dw_dma_irq_regs	MASK;		/* rw (set = irq enabled) */
++	struct dw_dma_irq_regs	CLEAR;		/* w (ack, affects "raw") */
++
++	DW_REG(STATUS_INT);			/* r */
++
++	/* software handshaking */
++	DW_REG(REQ_SRC);
++	DW_REG(REQ_DST);
++	DW_REG(SGL_REQ_SRC);
++	DW_REG(SGL_REQ_DST);
++	DW_REG(LAST_SRC);
++	DW_REG(LAST_DST);
++
++	/* miscellaneous */
++	DW_REG(CFG);
++	DW_REG(CH_EN);
++	DW_REG(ID);
++	DW_REG(TEST);
++
++	/* reserved */
++	DW_REG(__reserved0);
++	DW_REG(__reserved1);
++
++	/* optional encoded params, 0x3c8..0x3f7 */
++	u32	__reserved;
++
++	/* per-channel configuration registers */
++	u32	DWC_PARAMS[DW_DMA_MAX_NR_CHANNELS];
++	u32	MULTI_BLK_TYPE;
++	u32	MAX_BLK_SIZE;
++
++	/* top-level parameters */
++	u32	DW_PARAMS;
++};
++
++/* bursts size */
++enum dw_dma_msize {
++	DW_DMA_MSIZE_1,
++	DW_DMA_MSIZE_4,
++	DW_DMA_MSIZE_8,
++	DW_DMA_MSIZE_16,
++	DW_DMA_MSIZE_32,
++	DW_DMA_MSIZE_64,
++	DW_DMA_MSIZE_128,
++	DW_DMA_MSIZE_256,
++};
++
++/* Bitfields in LLP */
++#define DWC_LLP_LMS(x)		((x) & 3)	/* list master select */
++#define DWC_LLP_LOC(x)		((x) & ~3)	/* next lli */
++
++/* Bitfields in CTL_LO */
++#define DWC_CTLL_INT_EN		(1 << 0)	/* irqs enabled? */
++#define DWC_CTLL_DST_WIDTH(n)	((n)<<1)	/* bytes per element */
++#define DWC_CTLL_SRC_WIDTH(n)	((n)<<4)
++#define DWC_CTLL_DST_INC	(0<<7)		/* DAR update/not */
++#define DWC_CTLL_DST_DEC	(1<<7)
++#define DWC_CTLL_DST_FIX	(2<<7)
++#define DWC_CTLL_SRC_INC	(0<<9)		/* SAR update/not */
++#define DWC_CTLL_SRC_DEC	(1<<9)
++#define DWC_CTLL_SRC_FIX	(2<<9)
++#define DWC_CTLL_DST_MSIZE(n)	((n)<<11)	/* burst, #elements */
++#define DWC_CTLL_SRC_MSIZE(n)	((n)<<14)
++#define DWC_CTLL_S_GATH_EN	(1 << 17)	/* src gather, !FIX */
++#define DWC_CTLL_D_SCAT_EN	(1 << 18)	/* dst scatter, !FIX */
++#define DWC_CTLL_FC(n)		((n) << 20)
++#define DWC_CTLL_FC_M2M		(0 << 20)	/* mem-to-mem */
++#define DWC_CTLL_FC_M2P		(1 << 20)	/* mem-to-periph */
++#define DWC_CTLL_FC_P2M		(2 << 20)	/* periph-to-mem */
++#define DWC_CTLL_FC_P2P		(3 << 20)	/* periph-to-periph */
++/* plus 4 transfer types for peripheral-as-flow-controller */
++#define DWC_CTLL_DMS(n)		((n)<<23)	/* dst master select */
++#define DWC_CTLL_SMS(n)		((n)<<25)	/* src master select */
++#define DWC_CTLL_LLP_D_EN	(1 << 27)	/* dest block chain */
++#define DWC_CTLL_LLP_S_EN	(1 << 28)	/* src block chain */
++
++/* Bitfields in CTL_HI */
++#define DWC_CTLH_DONE		0x00001000
++#define DWC_CTLH_BLOCK_TS_MASK	0x00000fff
++
++/* Bitfields in CFG_LO */
++#define DWC_CFGL_CH_PRIOR_MASK	(0x7 << 5)	/* priority mask */
++#define DWC_CFGL_CH_PRIOR(x)	((x) << 5)	/* priority */
++#define DWC_CFGL_CH_SUSP	(1 << 8)	/* pause xfer */
++#define DWC_CFGL_FIFO_EMPTY	(1 << 9)	/* pause xfer */
++#define DWC_CFGL_HS_DST		(1 << 10)	/* handshake w/dst */
++#define DWC_CFGL_HS_SRC		(1 << 11)	/* handshake w/src */
++#define DWC_CFGL_LOCK_CH_XFER	(0 << 12)	/* scope of LOCK_CH */
++#define DWC_CFGL_LOCK_CH_BLOCK	(1 << 12)
++#define DWC_CFGL_LOCK_CH_XACT	(2 << 12)
++#define DWC_CFGL_LOCK_BUS_XFER	(0 << 14)	/* scope of LOCK_BUS */
++#define DWC_CFGL_LOCK_BUS_BLOCK	(1 << 14)
++#define DWC_CFGL_LOCK_BUS_XACT	(2 << 14)
++#define DWC_CFGL_LOCK_CH	(1 << 15)	/* channel lockout */
++#define DWC_CFGL_LOCK_BUS	(1 << 16)	/* busmaster lockout */
++#define DWC_CFGL_HS_DST_POL	(1 << 18)	/* dst handshake active low */
++#define DWC_CFGL_HS_SRC_POL	(1 << 19)	/* src handshake active low */
++#define DWC_CFGL_MAX_BURST(x)	((x) << 20)
++#define DWC_CFGL_RELOAD_SAR	(1 << 30)
++#define DWC_CFGL_RELOAD_DAR	(1 << 31)
++
++/* Bitfields in CFG_HI */
++#define DWC_CFGH_FCMODE		(1 << 0)
++#define DWC_CFGH_FIFO_MODE	(1 << 1)
++#define DWC_CFGH_PROTCTL(x)	((x) << 2)
++#define DWC_CFGH_DS_UPD_EN	(1 << 5)
++#define DWC_CFGH_SS_UPD_EN	(1 << 6)
++#define DWC_CFGH_SRC_PER(x)	((x) << 7)
++#define DWC_CFGH_DST_PER(x)	((x) << 12)
++
++/* Bitfields in SGR */
++#define DWC_SGR_SGI(x)		((x) << 0)
++#define DWC_SGR_SGC(x)		((x) << 20)
++
++/* Bitfields in DSR */
++#define DWC_DSR_DSI(x)		((x) << 0)
++#define DWC_DSR_DSC(x)		((x) << 20)
++
++/* Bitfields in CFG */
++#define DW_CFG_DMA_EN		(1 << 0)
++
++enum dw_dmac_flags {
++	DW_DMA_IS_CYCLIC = 0,
++	DW_DMA_IS_PAUSED = 1,
++	DW_DMA_IS_INITIALIZED = 2,
++};
++
++struct dw_dma_chan {
++	struct dma_chan			chan;
++	void __iomem			*ch_regs;
++	u8				mask;
++	u8				priority;
++	enum dma_transfer_direction	direction;
++
++	spinlock_t		lock;
++
++	/* these other elements are all protected by lock */
++	unsigned long		flags;
++	struct list_head	active_list;
++	struct list_head	queue;
++	struct dw_cyclic_desc	*cdesc;
++
++	unsigned int		descs_allocated;
++
++	/* hardware configuration */
++	unsigned int		block_size;
++
++	/* custom slave configuration */
++	struct dw_dma_slave	dws;
++
++	/* configuration passed via .device_config */
++	struct dma_slave_config dma_sconfig;
++};
++
++static inline struct dw_dma_chan_regs __iomem *
++__dwc_regs(struct dw_dma_chan *dwc)
++{
++	return dwc->ch_regs;
++}
++
++#define channel_readl(dwc, name) \
++	readl(&(__dwc_regs(dwc)->name))
++#define channel_writel(dwc, name, val) \
++	writel((val), &(__dwc_regs(dwc)->name))
++
++static inline struct dw_dma_chan *to_dw_dma_chan(struct dma_chan *chan)
++{
++	return container_of(chan, struct dw_dma_chan, chan);
++}
++
++struct dw_dma {
++	struct dma_device	dma;
++	void __iomem		*regs;
++	struct dma_pool		*desc_pool;
++	struct tasklet_struct	tasklet;
++
++	/* channels */
++	struct dw_dma_chan	*chan;
++	u8			all_chan_mask;
++	u8			in_use;
++
++	/* platform data */
++	struct dw_dma_platform_data	pdata;
++
++	struct clk		*clk;
++	int			irq;
++};
++
++static inline struct dw_dma_regs __iomem *__dw_regs(struct dw_dma *dw)
++{
++	return dw->regs;
++}
++
++#define dma_readl(dw, name) \
++	readl(&(__dw_regs(dw)->name))
++#define dma_writel(dw, name, val) \
++	writel((val), &(__dw_regs(dw)->name))
++
++#define channel_set_bit(dw, reg, mask) \
++	dma_writel(dw, reg, ((mask) << 8) | (mask))
++#define channel_clear_bit(dw, reg, mask) \
++	dma_writel(dw, reg, ((mask) << 8) | 0)
++
++static inline struct dw_dma *to_dw_dma(struct dma_device *ddev)
++{
++	return container_of(ddev, struct dw_dma, dma);
++}
++
++/* LLI == Linked List Item; a.k.a. DMA block descriptor */
++struct dw_lli {
++	/* values that are not changed by hardware */
++	__le32		sar;
++	__le32		dar;
++	__le32		llp;		/* chain to next lli */
++	__le32		ctllo;
++	/* values that may get written back: */
++	__le32		ctlhi;
++	/* sstat and dstat can snapshot peripheral register state.
++	 * silicon config may discard either or both...
++	 */
++	__le32		sstat;
++	__le32		dstat;
++};
++
++struct dw_desc {
++	/* FIRST values the hardware uses */
++	struct dw_lli			lli;
++
++#define lli_set(d, reg, v)		((d)->lli.reg |= cpu_to_le32(v))
++#define lli_clear(d, reg, v)		((d)->lli.reg &= ~cpu_to_le32(v))
++#define lli_read(d, reg)		le32_to_cpu((d)->lli.reg)
++#define lli_write(d, reg, v)		((d)->lli.reg = cpu_to_le32(v))
++
++	/* THEN values for driver housekeeping */
++	struct list_head		desc_node;
++	struct list_head		tx_list;
++	struct dma_async_tx_descriptor	txd;
++	size_t				len;
++	size_t				total_len;
++	u32				residue;
++};
++
++#define to_dw_desc(h)	list_entry(h, struct dw_desc, desc_node)
++
++static inline struct dw_desc *
++txd_to_dw_desc(struct dma_async_tx_descriptor *txd)
++{
++	return container_of(txd, struct dw_desc, txd);
++}
++
++#endif /* _ARK_DMA_PRIV_H */
+diff --git a/include/linux/dma/ark-dma.h b/include/linux/dma/ark-dma.h
+new file mode 100644
+index 000000000..064a537fa
+--- /dev/null
++++ b/include/linux/dma/ark-dma.h
+@@ -0,0 +1,26 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Endless (cyclic) transfers on the Arkmicro DMA controller
++ *
++ * Request the channel with dma_request_chan() and set it up with
++ * dmaengine_slave_config() as usual, then use these instead of
++ * dmaengine_prep_dma_cyclic(). The sound driver reads the position straight from
++ * the address registers, which the dmaengine interface can't offer.
++ */
++#ifndef _LINUX_DMA_ARK_DMA_H
++#define _LINUX_DMA_ARK_DMA_H
++
++#include <linux/dmaengine.h>
++
++int ark_dma_cyclic_prep(struct dma_chan *chan, dma_addr_t buf_addr,
++			size_t buf_len, size_t period_len,
++			enum dma_transfer_direction direction,
++			void (*callback)(void *param), void *param);
++void ark_dma_cyclic_free(struct dma_chan *chan);
++int ark_dma_cyclic_start(struct dma_chan *chan);
++void ark_dma_cyclic_stop(struct dma_chan *chan);
++
++dma_addr_t ark_dma_get_src_addr(struct dma_chan *chan);
++dma_addr_t ark_dma_get_dst_addr(struct dma_chan *chan);
++
++#endif /* _LINUX_DMA_ARK_DMA_H */
+diff --git a/sound/soc/Kconfig b/sound/soc/Kconfig
+index ce74818bd..13d04951d 100644
+--- a/sound/soc/Kconfig
++++ b/sound/soc/Kconfig
+@@ -105,6 +105,7 @@ config SND_SOC_USB
+ source "sound/soc/adi/Kconfig"
+ source "sound/soc/amd/Kconfig"
+ source "sound/soc/apple/Kconfig"
++source "sound/soc/arkmicro/Kconfig"
+ source "sound/soc/atmel/Kconfig"
+ source "sound/soc/au1x/Kconfig"
+ source "sound/soc/bcm/Kconfig"
+diff --git a/sound/soc/Makefile b/sound/soc/Makefile
+index 462322c38..7eadaa5bb 100644
+--- a/sound/soc/Makefile
++++ b/sound/soc/Makefile
+@@ -45,6 +45,7 @@ obj-$(CONFIG_SND_SOC)	+= snd-soc-core.o
+ obj-$(CONFIG_SND_SOC)	+= codecs/
+ obj-$(CONFIG_SND_SOC)	+= generic/
+ obj-$(CONFIG_SND_SOC)	+= apple/
++obj-$(CONFIG_SND_SOC)	+= arkmicro/
+ obj-$(CONFIG_SND_SOC)	+= adi/
+ obj-$(CONFIG_SND_SOC)	+= amd/
+ obj-$(CONFIG_SND_SOC)	+= atmel/
+diff --git a/sound/soc/arkmicro/Kconfig b/sound/soc/arkmicro/Kconfig
+new file mode 100644
+index 000000000..ad63c8824
+--- /dev/null
++++ b/sound/soc/arkmicro/Kconfig
+@@ -0,0 +1,29 @@
++# SPDX-License-Identifier: GPL-2.0-only
++config SND_SOC_ARK
++	tristate "ASoC support for Arkmicro"
++	depends on ARCH_ARKMICRO
++	help
++	  Say Y or M if you want to add support for the audio interfaces of
++	  the Arkmicro SoCs. You will also need to select the audio interfaces
++	  to support below.
++
++config SND_SOC_ARK1668_I2S
++	tristate "ARK1668 I2S Device Driver"
++	depends on SND_SOC_ARK && ARK_DMA
++	select SND_SOC_ARK1668_DAC
++	help
++	  Say Y or M if you want to add support for the I2S controllers in
++	  the Arkmicro ARK1668. The driver also moves the samples, using the
++	  endless transfers of the Arkmicro DMA driver directly.
++
++config SND_SOC_ARK1668_ADC
++	tristate "ARK1668 ADC for Audio in"
++	depends on SND_SOC_ARK
++	help
++	  Say Y or M to record from the ADC in the ARK1668.
++
++config SND_SOC_ARK1668_DAC
++	tristate "ARK1668 DAC for Audio out"
++	depends on SND_SOC_ARK
++	help
++	  Say Y or M to play through the DAC in the ARK1668.
+diff --git a/sound/soc/arkmicro/Makefile b/sound/soc/arkmicro/Makefile
+new file mode 100644
+index 000000000..b09fe0ec6
+--- /dev/null
++++ b/sound/soc/arkmicro/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0
++snd-soc-ark1668-i2s-y := ark1668_i2s.o
++
++obj-$(CONFIG_SND_SOC_ARK1668_I2S) += snd-soc-ark1668-i2s.o
++obj-$(CONFIG_SND_SOC_ARK1668_ADC) += ark1668-sdadc-codec.o
++obj-$(CONFIG_SND_SOC_ARK1668_DAC) += ark1668-sddac-codec.o
+diff --git a/sound/soc/arkmicro/ark1668-sdadc-codec.c b/sound/soc/arkmicro/ark1668-sdadc-codec.c
+new file mode 100755
+index 000000000..0a8168a85
+--- /dev/null
++++ b/sound/soc/arkmicro/ark1668-sdadc-codec.c
+@@ -0,0 +1,69 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARK1668 internal analogue-to-digital converter
++ *
++ * There's nothing to program here. The converter is powered up and set up in
++ * the registers of its I2S block, by ark_i2s_startup() in ark1668_i2s.c. The
++ * factory kernel's codec driver for it (which it calls "cs4334") doesn't touch
++ * any registers either.
++ */
++
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/platform_device.h>
++#include <sound/soc.h>
++
++#define ARKADC_RATES \
++	(SNDRV_PCM_RATE_11025 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 | \
++	SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 | \
++	SNDRV_PCM_RATE_64000 | SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 | \
++	SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000 | SNDRV_PCM_RATE_8000)
++
++static struct snd_soc_dai_driver ark_sdadc_dai = {
++	.name		= "ark-sdadc-codec",
++	.capture	= {
++		.stream_name	= "Capture",
++		.channels_min	= 1,
++		.channels_max	= 2,
++		.rates		= ARKADC_RATES,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE,
++	},
++};
++
++static const struct snd_soc_dapm_widget ark_sdadc_dapm_widgets[] = {
++	SND_SOC_DAPM_INPUT("MICIN"),
++	SND_SOC_DAPM_INPUT("RLINEIN"),
++	SND_SOC_DAPM_INPUT("LLINEIN"),
++};
++
++static const struct snd_soc_component_driver ark_sdadc_component_driver = {
++	.dapm_widgets		= ark_sdadc_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(ark_sdadc_dapm_widgets),
++	.legacy_dai_naming	= 1,
++};
++
++static int ark_sdadc_probe(struct platform_device *pdev)
++{
++	return devm_snd_soc_register_component(&pdev->dev,
++					       &ark_sdadc_component_driver,
++					       &ark_sdadc_dai, 1);
++}
++
++static const struct of_device_id ark_sdadc_match[] = {
++	{ .compatible = "arkmicro,ark1668-sdadc", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ark_sdadc_match);
++
++static struct platform_driver ark_sdadc_driver = {
++	.driver = {
++		.name		= "ark1668-sdadc",
++		.of_match_table	= ark_sdadc_match,
++	},
++	.probe	= ark_sdadc_probe,
++};
++module_platform_driver(ark_sdadc_driver);
++
++MODULE_DESCRIPTION("ARK adc codec driver");
++MODULE_AUTHOR("Sim");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/arkmicro/ark1668-sddac-codec.c b/sound/soc/arkmicro/ark1668-sddac-codec.c
+new file mode 100755
+index 000000000..316b5134d
+--- /dev/null
++++ b/sound/soc/arkmicro/ark1668-sddac-codec.c
+@@ -0,0 +1,207 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARK1668 internal digital-to-analogue converter
++ *
++ * Only the volume register belongs to this driver. The rest of the block,
++ * including power, is handled by ark1668_i2s.c.
++ */
++
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <sound/soc.h>
++
++#include "ark1668_i2s.h"
++#include "ark1668_i2s_sddac_regs.h"
++
++#define ARKDAC_RATES \
++	(SNDRV_PCM_RATE_11025 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 | \
++	SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 | \
++	SNDRV_PCM_RATE_64000 | SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 | \
++	SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000 | SNDRV_PCM_RATE_8000)
++
++struct ark_sddac {
++	void __iomem	*base;
++	u32		vol_l;
++	u32		vol_r;
++};
++
++/* The only DAC, for ark_audio_mute(), which has no device to go by */
++static struct ark_sddac *g_ark_sddac;
++
++static void ark_sddac_write_volume(struct ark_sddac *dac)
++{
++	writel(ARK_I2SSDDAC_DACR0_RVOL(dac->vol_r) |
++	       ARK_I2SSDDAC_DACR0_LVOL(dac->vol_l),
++	       dac->base + ARK_I2SSDDAC_DACR0);
++}
++
++static int ark_sddac_get_l_playback_volume(struct snd_kcontrol *kcontrol,
++					   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct ark_sddac *dac = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = dac->vol_l & 0x7f;
++	return 0;
++}
++
++static int ark_sddac_set_l_playback_volume(struct snd_kcontrol *kcontrol,
++					   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct ark_sddac *dac = snd_soc_component_get_drvdata(component);
++	u32 val = readl(dac->base + ARK_I2SSDDAC_DACR0);
++
++	dac->vol_l = ucontrol->value.integer.value[0];
++	val &= ~ARK_I2SSDDAC_DACR0_LVOL_MASK;
++	val |= ARK_I2SSDDAC_DACR0_LVOL(dac->vol_l);
++	writel(val, dac->base + ARK_I2SSDDAC_DACR0);
++	return 0;
++}
++
++static int ark_sddac_get_r_playback_volume(struct snd_kcontrol *kcontrol,
++					   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct ark_sddac *dac = snd_soc_component_get_drvdata(component);
++
++	ucontrol->value.integer.value[0] = dac->vol_r & 0x7f;
++	return 0;
++}
++
++static int ark_sddac_set_r_playback_volume(struct snd_kcontrol *kcontrol,
++					   struct snd_ctl_elem_value *ucontrol)
++{
++	struct snd_soc_component *component = snd_soc_kcontrol_component(kcontrol);
++	struct ark_sddac *dac = snd_soc_component_get_drvdata(component);
++	u32 val = readl(dac->base + ARK_I2SSDDAC_DACR0);
++
++	dac->vol_r = ucontrol->value.integer.value[0];
++	val &= ~ARK_I2SSDDAC_DACR0_RVOL_MASK;
++	val |= ARK_I2SSDDAC_DACR0_RVOL(dac->vol_r);
++	writel(val, dac->base + ARK_I2SSDDAC_DACR0);
++	return 0;
++}
++
++static const struct snd_kcontrol_new ark_sddac_snd_controls[] = {
++	/* custom_ui sets these by name with amixer, don't rename them */
++	SOC_SINGLE_EXT("Left Playback Volume", 0, 0, 127, 0,
++		       ark_sddac_get_l_playback_volume,
++		       ark_sddac_set_l_playback_volume),
++	SOC_SINGLE_EXT("Right Playback Volume", 0, 0, 127, 0,
++		       ark_sddac_get_r_playback_volume,
++		       ark_sddac_set_r_playback_volume),
++};
++
++static const struct snd_soc_dapm_widget ark_sddac_dapm_widgets[] = {
++	SND_SOC_DAPM_OUTPUT("LOUT"),
++	SND_SOC_DAPM_OUTPUT("ROUT"),
++};
++
++/*
++ * Called by the I2S driver around the start and stop of DMA, the way the
++ * factory kernel does it. It isn't a .mute_stream callback because the sound
++ * core calls that without regard to when DMA is ready, which was heard as clicks
++ * whenever the stream restarted.
++ */
++void ark_audio_mute(int mute)
++{
++	struct ark_sddac *dac = g_ark_sddac;
++
++	if (!dac)
++		return;
++
++	if (mute)
++		writel(0, dac->base + ARK_I2SSDDAC_DACR0);
++	else
++		ark_sddac_write_volume(dac);
++}
++EXPORT_SYMBOL_GPL(ark_audio_mute);
++
++static struct snd_soc_dai_driver ark_sddac_dai = {
++	.name		= "ark-sddac-codec",
++	.playback	= {
++		.stream_name	= "Playback",
++		.channels_min	= 1,
++		.channels_max	= 2,
++		.rates		= ARKDAC_RATES,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE,
++	},
++};
++
++static int ark_sddac_codec_probe(struct snd_soc_component *component)
++{
++	struct ark_sddac *dac = snd_soc_component_get_drvdata(component);
++
++	ark_sddac_write_volume(dac);
++	g_ark_sddac = dac;
++
++	return 0;
++}
++
++static void ark_sddac_codec_remove(struct snd_soc_component *component)
++{
++	g_ark_sddac = NULL;
++}
++
++static const struct snd_soc_component_driver ark_sddac_component_driver = {
++	.probe			= ark_sddac_codec_probe,
++	.remove			= ark_sddac_codec_remove,
++	.controls		= ark_sddac_snd_controls,
++	.num_controls		= ARRAY_SIZE(ark_sddac_snd_controls),
++	.dapm_widgets		= ark_sddac_dapm_widgets,
++	.num_dapm_widgets	= ARRAY_SIZE(ark_sddac_dapm_widgets),
++	.legacy_dai_naming	= 1,
++};
++
++static int ark_sddac_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ark_sddac *dac;
++	struct resource *res;
++
++	dac = devm_kzalloc(dev, sizeof(*dac), GFP_KERNEL);
++	if (!dac)
++		return -ENOMEM;
++
++	if (of_property_read_u32(dev->of_node, "left-volume", &dac->vol_l))
++		dac->vol_l = 100;
++
++	if (of_property_read_u32(dev->of_node, "right-volume", &dac->vol_r))
++		dac->vol_r = 100;
++
++	platform_set_drvdata(pdev, dac);
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -EINVAL;
++
++	/* Not reserved: ark1668_i2s.c drives, and reserves, the same block */
++	dac->base = devm_ioremap(dev, res->start, resource_size(res));
++	if (!dac->base)
++		return -ENOMEM;
++
++	return devm_snd_soc_register_component(dev, &ark_sddac_component_driver,
++					       &ark_sddac_dai, 1);
++}
++
++static const struct of_device_id ark_sddac_match[] = {
++	{ .compatible = "arkmicro,ark1668-sddac", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ark_sddac_match);
++
++static struct platform_driver ark_sddac_driver = {
++	.driver = {
++		.name		= "ark1668-sddac",
++		.of_match_table	= ark_sddac_match,
++	},
++	.probe	= ark_sddac_probe,
++};
++module_platform_driver(ark_sddac_driver);
++
++MODULE_DESCRIPTION("ARK dac codec driver");
++MODULE_AUTHOR("Sim");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/arkmicro/ark1668_i2s.c b/sound/soc/arkmicro/ark1668_i2s.c
+new file mode 100755
+index 000000000..b7c2a9e47
+--- /dev/null
++++ b/sound/soc/arkmicro/ark1668_i2s.c
+@@ -0,0 +1,591 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ARK1668 I2S controllers, and the moving of samples to and from them
++ *
++ * There are two: one feeds the internal DAC (playback), the other is fed by the
++ * internal ADC (microphone). Each has the registers of its converter in the same
++ * block, so the converters are powered up here and not in the codec drivers.
++ *
++ * Based on ark_i2s.c by Jack Tang <jacktang@astri.org>
++ *
++ * This doesn't use the generic dmaengine PCM code, on purpose. Like the factory
++ * kernel, it uses the endless transfers of the DMA driver directly and takes the
++ * position from the DMA address registers. With the generic code, sound
++ * stuttered during Android Auto.
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/dma/ark-dma.h>
++#include <linux/dma-mapping.h>
++#include <linux/dmaengine.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/timer.h>
++#include <sound/core.h>
++#include <sound/dmaengine_pcm.h>
++#include <sound/pcm.h>
++#include <sound/pcm_params.h>
++#include <sound/soc.h>
++
++#include "ark1668_i2s.h"
++#include "ark1668_i2s_sddac_regs.h"
++
++#define DRV_NAME	"ark1668-i2s"
++
++/* System registers */
++#define SYS_SOFT_RESET		0x6c
++#define SYS_SOFT_RESET_I2S2	BIT(0)
++#define SYS_SOFT_RESET_I2S1	BIT(2)
++
++/*
++ * The factory kernel also sets these bits in the timer's register page. They
++ * seem to let the clocks of the sound blocks through.
++ */
++#define AUDIO_CLK_BASE		0xe4a00000
++
++struct ark_i2s_dev {
++	void __iomem		*base;
++	void __iomem		*sys;
++	void __iomem		*nco;
++	struct clk		*clk;
++	phys_addr_t		phys;
++	struct timer_list	unmute_timer;
++};
++
++struct ark_pcm_rtd {
++	struct dma_chan		*chan;
++	bool			prepared;
++};
++
++static void ark_i2s_update(void __iomem *reg, u32 clear, u32 set)
++{
++	writel((readl(reg) & ~clear) | set, reg);
++}
++
++static void ark_i2s_start_playback(struct ark_i2s_dev *i2s)
++{
++	void __iomem *base = i2s->base;
++
++	/*
++	 * The DAC and its voltage reference must be powered up here: they're
++	 * off after recording, and without them there's only silence. The bit
++	 * clock (BCKD) is left alone to avoid a pop.
++	 */
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR0,
++		       ARK_I2SSDDAC_SACR0_DAC_PD | ARK_I2SSDDAC_SACR0_VREF_PD,
++		       ARK_I2SSDDAC_SACR0_I2SEN | ARK_I2SSDDAC_SACR0_TFTH |
++		       ARK_I2SSDDAC_SACR0_SARADC_DATA);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SAIMR,
++		       ARK_I2SSDDAC_SAIMR_TFS | ARK_I2SSDDAC_SAIMR_TUR, 0);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SAICR, 0,
++		       ARK_I2SSDDAC_SAICR_TXCR | ARK_I2SSDDAC_SAICR_TUR);
++	ark_i2s_update(base + ARK_I2SSDDAC_SAICR,
++		       ARK_I2SSDDAC_SAICR_TXCR | ARK_I2SSDDAC_SAICR_TUR, 0);
++
++	/* Without this the block never asks the DMA controller for samples */
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR0, 0,
++		       ARK_I2SSDDAC_SACR0_TDMAENA);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR1,
++		       ARK_I2SSDDAC_SACR1_DIS_PLAY, 0);
++
++	/* The volume register, DACR0, belongs to the DAC driver */
++
++	/* Swap left and right */
++	ark_i2s_update(base + ARK_I2SSDDAC_DACR1, 0,
++		       ARK_I2SSDDAC_DACR1_LRSW);
++}
++
++static void ark_i2s_start_capture(struct ark_i2s_dev *i2s)
++{
++	void __iomem *base = i2s->base;
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR0,
++		       ARK_I2SSDDAC_SACR0_SARADC_VREF |
++		       ARK_I2SSDDAC_SACR0_SARADC_DATA |
++		       ARK_I2SSDDAC_SACR0_DACCLK_EDGE |
++		       ARK_I2SSDDAC_SACR0_RDMAENA |
++		       ARK_I2SSDDAC_SACR0_LOOPBACK |
++		       ARK_I2SSDDAC_SACR0_BCKD |
++		       ARK_I2SSDDAC_SACR0_SYNCD,
++		       ARK_I2SSDDAC_SACR0_MIC_LINE_SEL |
++		       ARK_I2SSDDAC_SACR0_SARADC_POW_EN |
++		       ARK_I2SSDDAC_SACR0_SARADC_EN |
++		       ARK_I2SSDDAC_SACR0_DAC_PD |
++		       ARK_I2SSDDAC_SACR0_VREF_PD |
++		       ARK_I2SSDDAC_SACR0_RFTH |
++		       ARK_I2SSDDAC_SACR0_I2SEN);
++
++	/*
++	 * Let the ADC's voltage reference settle before sampling. 3 ms is a
++	 * guess, there's no datasheet.
++	 */
++	mdelay(3);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SAIMR,
++		       ARK_I2SSDDAC_SAIMR_RFS | ARK_I2SSDDAC_SAIMR_ROR, 0);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SAICR, 0,
++		       ARK_I2SSDDAC_SAICR_RXCR | ARK_I2SSDDAC_SAICR_ROR);
++	ark_i2s_update(base + ARK_I2SSDDAC_SAICR,
++		       ARK_I2SSDDAC_SAICR_RXCR | ARK_I2SSDDAC_SAICR_ROR, 0);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR0, 0,
++		       ARK_I2SSDDAC_SACR0_RDMAENA);
++
++	/* Highest gain, and microphone boost */
++	writel(ARK_I2SSDDAC_ADCR0_LCH_VOL | ARK_I2SSDDAC_ADCR0_RCH_VOL |
++	       ARK_I2SSDDAC_ADCR0_MIC_ENH, base + ARK_I2SSDDAC_ADCR0);
++
++	ark_i2s_update(base + ARK_I2SSDDAC_SACR1,
++		       ARK_I2SSDDAC_SACR1_DIS_REC, 0);
++}
++
++static int ark_i2s_startup(struct snd_pcm_substream *substream,
++			   struct snd_soc_dai *dai)
++{
++	struct ark_i2s_dev *i2s = snd_soc_dai_get_drvdata(dai);
++	bool playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
++
++	if (i2s->phys == I2S1_BASE) {
++		ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL09, 0,
++			       ARK_SYS_I2S2_BCLK | ARK_SYS_I2S2_SADATA |
++			       ARK_SYS_I2S2_SYNC);
++		ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL0A, 0, 7 << 8);
++		ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL0C, 0,
++			       ARK_SYS_I2S_MCLK_AUX);
++		if (playback)
++			ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL06, 0,
++				       ARK_SYS_I2S_DATA_DIR_OUT);
++		else
++			ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL06,
++				       ARK_SYS_I2S_DATA_DIR_OUT, 0);
++	} else if (playback) {
++		ark_i2s_update(i2s->sys + ARK_SYS_PAD_CTRL0C, 0,
++			       ARK_SYS_I2S_MCLK_AUX);
++	}
++
++	if (playback)
++		ark_i2s_start_playback(i2s);
++	else
++		ark_i2s_start_capture(i2s);
++
++	return 0;
++}
++
++static int ark_i2s_hw_params(struct snd_pcm_substream *substream,
++			     struct snd_pcm_hw_params *params,
++			     struct snd_soc_dai *dai)
++{
++	struct ark_i2s_dev *i2s = snd_soc_dai_get_drvdata(dai);
++	u32 step = 256 * 2;
++	u32 modulo;
++
++	if (!i2s->nco)
++		return 0;
++
++	/* mclk = rate * 256, mclk = freq * step / (2 * modulo) */
++	modulo = clk_get_rate(i2s->clk) / params_rate(params);
++	writel((step << 16) | modulo, i2s->nco);
++
++	return 0;
++}
++
++static void ark_i2s_unmute_timer_cb(struct timer_list *t)
++{
++	ark_audio_mute(0);
++}
++
++/*
++ * Mute while DMA and the FIFO settle, as the factory kernel does. The delay must
++ * not be spent here: this runs with interrupts off, and when a stream kept
++ * restarting, waiting 3 ms each time made the stutter much worse.
++ *
++ * Starting and stopping DMA itself is done in ark_pcm_trigger().
++ */
++static int ark_i2s_trigger(struct snd_pcm_substream *substream, int cmd,
++			   struct snd_soc_dai *dai)
++{
++	struct ark_i2s_dev *i2s = snd_soc_dai_get_drvdata(dai);
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			ark_audio_mute(1);
++			mod_timer(&i2s->unmute_timer,
++				  jiffies + msecs_to_jiffies(3));
++		}
++		return 0;
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++			/* Can't wait for a running callback in this context */
++			timer_delete(&i2s->unmute_timer);
++			ark_audio_mute(1);
++		}
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++#define ARK_I2S_RATES \
++	(SNDRV_PCM_RATE_11025 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 | \
++	SNDRV_PCM_RATE_32000 | SNDRV_PCM_RATE_44100 | SNDRV_PCM_RATE_48000 | \
++	SNDRV_PCM_RATE_64000 | SNDRV_PCM_RATE_88200 | SNDRV_PCM_RATE_96000 | \
++	SNDRV_PCM_RATE_176400 | SNDRV_PCM_RATE_192000 | SNDRV_PCM_RATE_8000)
++
++static const struct snd_soc_dai_ops ark_i2s_dai_ops = {
++	.startup	= ark_i2s_startup,
++	.trigger	= ark_i2s_trigger,
++	.hw_params	= ark_i2s_hw_params,
++};
++
++static struct snd_soc_dai_driver ark_i2s_dai = {
++	.playback = {
++		.channels_min	= 1,
++		.channels_max	= 2,
++		.rates		= ARK_I2S_RATES,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE |
++				  SNDRV_PCM_FMTBIT_S24_LE |
++				  SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.capture = {
++		.channels_min	= 2,
++		.channels_max	= 2,
++		.rates		= ARK_I2S_RATES,
++		.formats	= SNDRV_PCM_FMTBIT_S16_LE |
++				  SNDRV_PCM_FMTBIT_S24_LE |
++				  SNDRV_PCM_FMTBIT_S32_LE,
++	},
++	.ops = &ark_i2s_dai_ops,
++	.symmetric_rate = 1,
++};
++
++static const struct snd_pcm_hardware ark1668_pcm_hardware = {
++	.info			= SNDRV_PCM_INFO_MMAP |
++				  SNDRV_PCM_INFO_MMAP_VALID |
++				  SNDRV_PCM_INFO_PAUSE |
++				  SNDRV_PCM_INFO_RESUME |
++				  SNDRV_PCM_INFO_INTERLEAVED |
++				  SNDRV_PCM_INFO_BLOCK_TRANSFER,
++	.formats		= SNDRV_PCM_FMTBIT_S16_LE,
++	.rates			= ARK_I2S_RATES,
++	.rate_min		= 8000,
++	.rate_max		= 192000,
++	.channels_min		= 1,
++	.channels_max		= 2,
++	.buffer_bytes_max	= 64 * 4096,
++	.period_bytes_min	= 64,
++	.period_bytes_max	= 4096,
++	.periods_min		= 1,
++	.periods_max		= 64,
++};
++
++static void ark_pcm_dma_period_done(void *param)
++{
++	snd_pcm_period_elapsed(param);
++}
++
++static int ark_pcm_open(struct snd_soc_component *component,
++			struct snd_pcm_substream *substream)
++{
++	bool playback = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
++	struct ark_pcm_rtd *prtd;
++	int ret;
++
++	prtd = kzalloc(sizeof(*prtd), GFP_KERNEL);
++	if (!prtd)
++		return -ENOMEM;
++
++	prtd->chan = dma_request_chan(component->dev, playback ? "tx" : "rx");
++	if (IS_ERR(prtd->chan)) {
++		ret = dev_err_probe(component->dev, PTR_ERR(prtd->chan),
++				    "failed to get DMA channel\n");
++		goto err_free;
++	}
++
++	ret = snd_pcm_hw_constraint_integer(substream->runtime,
++					    SNDRV_PCM_HW_PARAM_PERIODS);
++	if (ret < 0)
++		goto err_release;
++
++	snd_soc_set_runtime_hwparams(substream, &ark1668_pcm_hardware);
++	substream->runtime->private_data = prtd;
++
++	return 0;
++
++err_release:
++	dma_release_channel(prtd->chan);
++err_free:
++	kfree(prtd);
++	return ret;
++}
++
++static int ark_pcm_close(struct snd_soc_component *component,
++			 struct snd_pcm_substream *substream)
++{
++	struct ark_pcm_rtd *prtd = substream->runtime->private_data;
++
++	dma_release_channel(prtd->chan);
++	kfree(prtd);
++
++	return 0;
++}
++
++static int ark_pcm_hw_params(struct snd_soc_component *component,
++			     struct snd_pcm_substream *substream,
++			     struct snd_pcm_hw_params *params)
++{
++	struct ark_i2s_dev *i2s = snd_soc_component_get_drvdata(component);
++	struct ark_pcm_rtd *prtd = substream->runtime->private_data;
++	struct dma_slave_config config = {};
++	int ret;
++
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
++		config.direction = DMA_MEM_TO_DEV;
++		config.dst_addr = i2s->phys + ARK_I2SSDDAC_SADR;
++		config.dst_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++		config.dst_maxburst = 16;
++	} else {
++		config.direction = DMA_DEV_TO_MEM;
++		config.src_addr = i2s->phys + ARK_I2SSDDAC_SADR;
++		config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
++		config.src_maxburst = 16;
++	}
++
++	ret = dmaengine_slave_config(prtd->chan, &config);
++	if (ret)
++		dev_err(component->dev, "DMA config failed: %d\n", ret);
++
++	return ret;
++}
++
++static void ark_pcm_unprepare(struct ark_pcm_rtd *prtd)
++{
++	if (prtd->prepared) {
++		ark_dma_cyclic_free(prtd->chan);
++		prtd->prepared = false;
++	}
++}
++
++static int ark_pcm_hw_free(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream)
++{
++	ark_pcm_unprepare(substream->runtime->private_data);
++
++	return 0;
++}
++
++static int ark_pcm_prepare(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct ark_pcm_rtd *prtd = runtime->private_data;
++	int ret;
++
++	/*
++	 * Always build a new transfer. Reusing the old one after a stop made
++	 * sound die after enough pauses and restarts.
++	 */
++	ark_pcm_unprepare(prtd);
++
++	ret = ark_dma_cyclic_prep(prtd->chan, runtime->dma_addr,
++				  snd_pcm_lib_buffer_bytes(substream),
++				  snd_pcm_lib_period_bytes(substream),
++				  snd_pcm_substream_to_dma_direction(substream),
++				  ark_pcm_dma_period_done, substream);
++	if (ret)
++		return ret;
++
++	prtd->prepared = true;
++
++	return 0;
++}
++
++static int ark_pcm_trigger(struct snd_soc_component *component,
++			   struct snd_pcm_substream *substream, int cmd)
++{
++	struct ark_pcm_rtd *prtd = substream->runtime->private_data;
++
++	switch (cmd) {
++	case SNDRV_PCM_TRIGGER_START:
++	case SNDRV_PCM_TRIGGER_RESUME:
++	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
++		return ark_dma_cyclic_start(prtd->chan);
++	case SNDRV_PCM_TRIGGER_STOP:
++	case SNDRV_PCM_TRIGGER_SUSPEND:
++	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
++		ark_dma_cyclic_stop(prtd->chan);
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static snd_pcm_uframes_t ark_pcm_pointer(struct snd_soc_component *component,
++					 struct snd_pcm_substream *substream)
++{
++	struct snd_pcm_runtime *runtime = substream->runtime;
++	struct ark_pcm_rtd *prtd = runtime->private_data;
++	dma_addr_t pos;
++
++	/* The address on the memory side is the one that moves */
++	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
++		pos = ark_dma_get_src_addr(prtd->chan);
++	else
++		pos = ark_dma_get_dst_addr(prtd->chan);
++
++	if (pos < runtime->dma_addr)
++		return 0;
++
++	return bytes_to_frames(runtime, pos - runtime->dma_addr) %
++		runtime->buffer_size;
++}
++
++static int ark_pcm_construct(struct snd_soc_component *component,
++			     struct snd_soc_pcm_runtime *rtd)
++{
++	struct device *dev = rtd->card->snd_card->dev;
++	int ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	return snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV, dev,
++					ark1668_pcm_hardware.buffer_bytes_max,
++					ark1668_pcm_hardware.buffer_bytes_max);
++}
++
++static const struct snd_soc_component_driver ark1668_i2s_component = {
++	.name			= DRV_NAME,
++	.open			= ark_pcm_open,
++	.close			= ark_pcm_close,
++	.hw_params		= ark_pcm_hw_params,
++	.hw_free		= ark_pcm_hw_free,
++	.prepare		= ark_pcm_prepare,
++	.trigger		= ark_pcm_trigger,
++	.pointer		= ark_pcm_pointer,
++	.pcm_construct		= ark_pcm_construct,
++	/* On stop, stop DMA and then mute: the order 4.19 used */
++	.trigger_stop		= SND_SOC_TRIGGER_ORDER_LDC,
++	.legacy_dai_naming	= 1,
++};
++
++static int ark_i2s_enable_block(struct ark_i2s_dev *i2s)
++{
++	void __iomem *aud = ioremap(AUDIO_CLK_BASE, 0x1000);
++
++	if (!aud)
++		return -ENOMEM;
++
++	if (i2s->phys == I2S1_BASE) {
++		ark_i2s_update(i2s->sys + SYS_SOFT_RESET, SYS_SOFT_RESET_I2S2, 0);
++
++		ark_i2s_update(aud + 0x1e4, 0, 0x3f000000);
++		ark_i2s_update(aud + 0x1e8, 0, 0x700);
++		ark_i2s_update(aud + 0x1f0, 0, 0x400);
++		ark_i2s_update(aud + 0x1d8, 0x80000000, 0);
++	} else if (i2s->phys == I2S_BASE) {
++		ark_i2s_update(i2s->sys + SYS_SOFT_RESET, SYS_SOFT_RESET_I2S1, 0);
++
++		ark_i2s_update(aud + 0x1f0, 0, 0x400);
++	}
++
++	iounmap(aud);
++
++	return 0;
++}
++
++static void ark_i2s_shutdown_timer(void *data)
++{
++	timer_shutdown_sync(data);
++}
++
++static int ark1668_i2s_drv_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ark_i2s_dev *i2s;
++	struct resource *mem;
++	u32 nco_reg;
++	int ret;
++
++	i2s = devm_kzalloc(dev, sizeof(*i2s), GFP_KERNEL);
++	if (!i2s)
++		return -ENOMEM;
++
++	i2s->base = devm_platform_get_and_ioremap_resource(pdev, 0, &mem);
++	if (IS_ERR(i2s->base))
++		return PTR_ERR(i2s->base);
++	i2s->phys = mem->start;
++
++	/* Not reserved: the system registers are shared with other drivers */
++	i2s->sys = devm_ioremap(dev, SYS_BASE, 0x1000);
++	if (!i2s->sys)
++		return -ENOMEM;
++
++	if (!of_property_read_u32(dev->of_node, "nco-reg", &nco_reg)) {
++		i2s->nco = devm_ioremap(dev, nco_reg, 0x10);
++		if (!i2s->nco)
++			return -ENOMEM;
++	}
++
++	timer_setup(&i2s->unmute_timer, ark_i2s_unmute_timer_cb, 0);
++	ret = devm_add_action_or_reset(dev, ark_i2s_shutdown_timer,
++				       &i2s->unmute_timer);
++	if (ret)
++		return ret;
++
++	ret = ark_i2s_enable_block(i2s);
++	if (ret)
++		return ret;
++
++	i2s->clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(i2s->clk))
++		return dev_err_probe(dev, PTR_ERR(i2s->clk),
++				     "cannot get the i2s clock\n");
++
++	dev_set_drvdata(dev, i2s);
++
++	ret = devm_snd_soc_register_component(dev, &ark1668_i2s_component,
++					      &ark_i2s_dai, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "could not register DAI\n");
++
++	/* Power on, bit clock output */
++	ark_i2s_update(i2s->base + ARK_I2SSDDAC_SACR0,
++		       ARK_I2SSDDAC_SACR0_VREF_PD | ARK_I2SSDDAC_SACR0_DAC_PD,
++		       ARK_I2SSDDAC_SACR0_SARADC_POW_EN |
++		       ARK_I2SSDDAC_SACR0_BCKD);
++
++	return 0;
++}
++
++static const struct of_device_id ark1668_i2s_match[] = {
++	{ .compatible = "arkmicro,ark1668-i2s", },
++	{},
++};
++MODULE_DEVICE_TABLE(of, ark1668_i2s_match);
++
++static struct platform_driver ark1668_i2s_driver = {
++	.probe		= ark1668_i2s_drv_probe,
++	.driver		= {
++		.name		= DRV_NAME,
++		.of_match_table	= ark1668_i2s_match,
++	},
++};
++module_platform_driver(ark1668_i2s_driver);
++
++MODULE_AUTHOR("Jack Tang, jacktang@astri.org");
++MODULE_DESCRIPTION("ARK I2S SoC Interface");
++MODULE_LICENSE("GPL");
+diff --git a/sound/soc/arkmicro/ark1668_i2s.h b/sound/soc/arkmicro/ark1668_i2s.h
+new file mode 100755
+index 000000000..f3d027233
+--- /dev/null
++++ b/sound/soc/arkmicro/ark1668_i2s.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ARK1668_I2S_H__
++#define __ARK1668_I2S_H__
++
++#define SYS_BASE		0xe4900000
++#define I2S_BASE		0xe4000000	/* I2S1, with the internal DAC */
++#define I2S1_BASE		0xe8200000	/* I2S2, with the internal ADC */
++
++/*
++ * Mutes (1) or unmutes (0) the internal DAC. The I2S driver calls it around the
++ * start and stop of DMA. Does nothing until the DAC has been probed.
++ */
++void ark_audio_mute(int mute);
++
++#endif
+diff --git a/sound/soc/arkmicro/ark1668_i2s_sddac_regs.h b/sound/soc/arkmicro/ark1668_i2s_sddac_regs.h
+new file mode 100644
+index 000000000..4cecef1cd
+--- /dev/null
++++ b/sound/soc/arkmicro/ark1668_i2s_sddac_regs.h
+@@ -0,0 +1,100 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __ARK1668_I2S_SDDAC_REGS_H__
++#define __ARK1668_I2S_SDDAC_REGS_H__
++
++#define ARK_SYS_PAD_CTRL06						0x1d8
++#define ARK_SYS_I2S_DATA_DIR_OUT				(1 << 31)
++#define ARK_SYS_I2S_BCLK_MASK					(0xf << 20)
++#define ARK_SYS_I2S_MCLK_MASK					(0xf << 16)
++#define ARK_SYS_I2S_SADATA_MASK				(0xf << 12)
++#define ARK_SYS_I2S_SYNC_MASK					(0xf << 8)
++
++#define ARK_SYS_I2S_BCLK					(0x4 << 20)
++#define ARK_SYS_I2S_MCLK					(0x4 << 16)
++#define ARK_SYS_I2S_SADATA				(0x4 << 12)
++#define ARK_SYS_I2S_SYNC					(0x4 << 8)
++
++
++#define ARK_SYS_PAD_CTRL09						0x1e4
++#define ARK_SYS_I2S2_BCLK							(3 << 28)
++#define ARK_SYS_I2S2_SADATA						(3 << 26)
++#define ARK_SYS_I2S2_SYNC						(3 << 24)
++
++#define ARK_SYS_PAD_CTRL0A						0x1e8
++
++
++#define ARK_SYS_PAD_CTRL0C						0x1f0
++#define ARK_SYS_I2S_MCLK_AUX				(1 << 10)
++/* Register definition */
++
++#define ARK_I2SSDDAC_SACR0					0x00
++#define ARK_I2SSDDAC_SACR0_I2SEN			(1 << 0)
++#define ARK_I2SSDDAC_SACR0_SYNCD			(1 << 1)
++#define ARK_I2SSDDAC_SACR0_BCKD				(1 << 2)
++#define ARK_I2SSDDAC_SACR0_TDMAENA			(1 << 3)
++#define ARK_I2SSDDAC_SACR0_RESET			(1 << 4)
++#define ARK_I2SSDDAC_SACR0_LOOPBACK			(1 << 5)
++#define ARK_I2SSDDAC_SACR0_RDMAENA			(1 << 6)
++#define ARK_I2SSDDAC_SACR0_DACCLK_EDGE		(1 << 7)
++#define ARK_I2SSDDAC_SACR0_TFTH				(0xF << 8)
++#define ARK_I2SSDDAC_SACR0_RFTH				(0x10 << 16)
++#define ARK_I2SSDDAC_SACR0_VREF_PD			(1 << 21)
++#define ARK_I2SSDDAC_SACR0_DAC_PD			(1 << 22)
++#define ARK_I2SSDDAC_SACR0_SARADC_EN		(1 << 23)
++#define ARK_I2SSDDAC_SACR0_SARADC_DATA		(1 << 24)
++#define ARK_I2SSDDAC_SACR0_SARADC_POW_EN	(1 << 25)
++#define ARK_I2SSDDAC_SACR0_MIC_LINE_SEL		(1 << 26)
++#define ARK_I2SSDDAC_SACR0_ADC_PGA_OP		(1 << 27)
++#define ARK_I2SSDDAC_SACR0_SARADC_VREF		(1 << 28)
++
++#define ARK_I2SSDDAC_SACR1					0x04
++#define ARK_I2SSDDAC_SACR1_DIS_REC			(1 << 0)
++#define ARK_I2SSDDAC_SACR1_DIS_PLAY			(1 << 1)
++
++#define ARK_I2SSDDAC_DACR0					0x08
++#define ARK_I2SSDDAC_DACR0_LVOL_MASK			(0x7f << 0)
++#define ARK_I2SSDDAC_DACR0_LVOL(x)			(((x) & 0x7f) << 0)
++#define ARK_I2SSDDAC_DACR0_RVOL_MASK			(0x7f << 8)
++#define ARK_I2SSDDAC_DACR0_RVOL(x)			(((x) & 0x7f) << 8)
++
++#define ARK_I2SSDDAC_SASR0					0x0C
++#define ARK_I2SSDDAC_SASR0_TNF				(1 << 0)
++#define ARK_I2SSDDAC_SASR0_RNE				(1 << 1)
++#define ARK_I2SSDDAC_SASR0_BSY				(1 << 2)
++#define ARK_I2SSDDAC_SASR0_TFS				(1 << 3)
++#define ARK_I2SSDDAC_SASR0_RFS				(1 << 4)
++#define ARK_I2SSDDAC_SASR0_TUR				(1 << 5)
++#define ARK_I2SSDDAC_SASR0_ROR				(1 << 6)
++#define ARK_I2SSDDAC_SASR0_TFL				(0x3F << 8)
++#define ARK_I2SSDDAC_SASR0_RFL				(0x3F << 16)
++
++#define ARK_I2SSDDAC_DACR1					0x10
++#define ARK_I2SSDDAC_DACR1_VOL_TH			(0x1F << 0)
++#define ARK_I2SSDDAC_DACR1_LRSW				(1 << 5)
++
++/* Interrupt Mask */
++#define ARK_I2SSDDAC_SAIMR					0x14
++#define ARK_I2SSDDAC_SAIMR_TFS				(1 << 3)
++#define ARK_I2SSDDAC_SAIMR_RFS				(1 << 4)
++#define ARK_I2SSDDAC_SAIMR_TUR				(1 << 5)
++#define ARK_I2SSDDAC_SAIMR_ROR				(1 << 6)
++
++/* Interrupt Clear */
++#define ARK_I2SSDDAC_SAICR					0x18
++#define ARK_I2SSDDAC_SAICR_TXCR				(1 << 3)
++#define ARK_I2SSDDAC_SAICR_RXCR				(1 << 4)
++#define ARK_I2SSDDAC_SAICR_TUR				(1 << 5)
++#define ARK_I2SSDDAC_SAICR_ROR				(1 << 6)
++
++/* SARADC Control Register */
++#define ARK_I2SSDDAC_ADCR0					0x1C
++#define ARK_I2SSDDAC_ADCR0_LCH_VOL			(0xF << 0)
++#define ARK_I2SSDDAC_ADCR0_RCH_VOL			(0xF << 4)
++#define ARK_I2SSDDAC_ADCR0_MIC_ENH			(1 << 8)
++#define ARK_I2SSDDAC_ADCR0_LCH_FILTER		(0x3 << 9)
++#define ARK_I2SSDDAC_ADCR0_RCH_FILTER		(0x3 << 11)
++
++/* Serial Audio Data Register (TX and RX FIFO Access) */
++#define ARK_I2SSDDAC_SADR					0x80
++
++#endif

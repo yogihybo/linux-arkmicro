@@ -1,0 +1,2496 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:34 +1100
+Subject: [PATCH] mtd, input, pwm, rtc, watchdog: add the ARK1668 flash, touch
+ and small parts
+
+---
+ drivers/input/touchscreen/Kconfig      |  10 +
+ drivers/input/touchscreen/Makefile     |   1 +
+ drivers/input/touchscreen/ark1680_ts.c | 459 ++++++++++++++
+ drivers/mtd/nand/raw/Kconfig           |   9 +
+ drivers/mtd/nand/raw/Makefile          |   1 +
+ drivers/mtd/nand/raw/ark_nand.c        | 846 +++++++++++++++++++++++++
+ drivers/pwm/Kconfig                    |   8 +
+ drivers/pwm/Makefile                   |   1 +
+ drivers/pwm/pwm-ark.c                  | 189 ++++++
+ drivers/rtc/Kconfig                    |   8 +
+ drivers/rtc/Makefile                   |   1 +
+ drivers/rtc/rtc-ark.c                  | 433 +++++++++++++
+ drivers/watchdog/Kconfig               |   9 +
+ drivers/watchdog/Makefile              |   1 +
+ drivers/watchdog/ark_wdt.c             | 351 ++++++++++
+ 15 files changed, 2327 insertions(+)
+ create mode 100644 drivers/input/touchscreen/ark1680_ts.c
+ create mode 100644 drivers/mtd/nand/raw/ark_nand.c
+ create mode 100644 drivers/pwm/pwm-ark.c
+ create mode 100644 drivers/rtc/rtc-ark.c
+ create mode 100644 drivers/watchdog/ark_wdt.c
+
+diff --git a/drivers/input/touchscreen/Kconfig b/drivers/input/touchscreen/Kconfig
+index 7d5b72ee0..17bf744e2 100644
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -127,6 +127,16 @@ config TOUCHSCREEN_AR1021_I2C
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called ar1021_i2c.
+ 
++config TOUCHSCREEN_ARK1680
++	tristate "ARK1680/ARK1668 on-SoC resistive ADC touchscreen"
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	depends on OF && HAS_IOMEM
++	help
++	  Say Y here to support the ARK1680/ARK1668 SoC's built-in
++	  resistive ADC touchscreen controller.
++
++	  If unsure, say N.
++
+ config TOUCHSCREEN_ATMEL_MXT
+ 	tristate "Atmel mXT I2C Touchscreen"
+ 	depends on I2C
+diff --git a/drivers/input/touchscreen/Makefile b/drivers/input/touchscreen/Makefile
+index ab9abd151..09af8868e 100644
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -17,6 +17,7 @@ obj-$(CONFIG_TOUCHSCREEN_ADC)		+= resistive-adc-touch.o
+ obj-$(CONFIG_TOUCHSCREEN_ADS7846)	+= ads7846.o
+ obj-$(CONFIG_TOUCHSCREEN_APPLE_Z2)	+= apple_z2.o
+ obj-$(CONFIG_TOUCHSCREEN_AR1021_I2C)	+= ar1021_i2c.o
++obj-$(CONFIG_TOUCHSCREEN_ARK1680)	+= ark1680_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_ATMEL_MXT)	+= atmel_mxt_ts.o
+ obj-$(CONFIG_TOUCHSCREEN_AUO_PIXCIR)	+= auo-pixcir-ts.o
+ obj-$(CONFIG_TOUCHSCREEN_BU21013)	+= bu21013_ts.o
+diff --git a/drivers/input/touchscreen/ark1680_ts.c b/drivers/input/touchscreen/ark1680_ts.c
+new file mode 100644
+index 000000000..1a5dd7558
+--- /dev/null
++++ b/drivers/input/touchscreen/ark1680_ts.c
+@@ -0,0 +1,459 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * ARK1680 on-SoC resistive ADC touchscreen controller driver.
++ *
++ * Port of the stock 3.4.0 vendor driver (ark1680_ts.ko) to 4.19, based on
++ * static disassembly of the compiled module plus the board-file resource
++ * registration recovered from the stock vmlinux — see
++ * docs/ARK1680_TS_REVERSE_ENGINEERING.md for the full derivation. Register
++ * offsets, the init sequence, the 4-sample median coordinate filter, and
++ * the input event protocol below are a faithful reproduction of that
++ * disassembly. Not yet hardware-tested.
++ *
++ * This is the resistive touch path this specific unit's stock firmware
++ * actually selects (via the /msnprofile/ark1680_ts marker file) — not
++ * the GT911 I2C capacitive path.
++ */
++
++#include <linux/module.h>
++#include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/platform_device.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/input.h>
++#include <linux/slab.h>
++#include <linux/of.h>
++
++/*
++ * debug=1 (module param, or /sys/module/ark1680_ts/parameters/debug)
++ * turns on per-IRQ tracing of raw ADC status/samples and filtered
++ * coordinates — off by default since it fires every touch IRQ.
++ * Probe-time milestones and all error paths always log via dev_info/
++ * dev_err regardless of this flag, so `dmesg | grep ark1680_ts` is
++ * useful for bring-up debugging even without turning it on.
++ */
++static bool ark1680_ts_debug;
++module_param_named(debug, ark1680_ts_debug, bool, 0644);
++MODULE_PARM_DESC(debug, "Trace raw ADC samples/status and filtered coordinates per IRQ (default: off)");
++
++#define ark_ts_dbg(ts, fmt, ...) \
++	do { \
++		if (ark1680_ts_debug) \
++			dev_info((ts)->dev, fmt, ##__VA_ARGS__); \
++	} while (0)
++
++/* ADC/TSC register block offsets (base: DT "reg", phys 0xe4500000 stock) */
++#define ARK_TS_CH_ENABLE	0x00	/* channel/mode enable bits */
++#define ARK_TS_CH_CONFIG	0x08	/* per-channel config/threshold */
++#define ARK_TS_IRQ_STATUS	0x0c	/* IRQ cause bits; write to ack */
++#define ARK_TS_ADC_RESULT	0x14	/* per-channel conversion result */
++#define ARK_TS_RAW_X		0x24	/* raw X sample (>>1 to use) */
++#define ARK_TS_RAW_Y		0x28	/* raw Y sample (>>1 to use) */
++#define ARK_TS_DBCNT		0x2c	/* debounce count */
++#define ARK_TS_DETINTER		0x30	/* detect interval */
++
++/* Shared SoC syscon/pinctrl block offsets (fixed phys 0xe4900000, 0x200
++ * bytes — same block as the "sregs"/pinctrl0 DT node; stock driver maps
++ * it directly rather than going through the pinctrl subsystem, and this
++ * port keeps that literal behaviour for a straightforward first pass). */
++#define ARK_SYS_MMIO_PHYS	0xe4900000
++#define ARK_SYS_MMIO_SIZE	0x200
++
++#define ARK_SYS_CLKEN		0x48	/* OR bit 0x8: ADC/TSC clock enable */
++#define ARK_SYS_PADCFG		0x50	/* OR bit 0x800: pad/pull config */
++#define ARK_SYS_ADCCLKDIV	0x64	/* ADC clock divider */
++#define ARK_SYS_PINMUX0		0x140	/* clear bit 0x400000: pinmux */
++#define ARK_SYS_PINMUX1		0x144	/* clear bit 0x4000: pinmux */
++
++/* Stock init constants */
++#define ARK_TS_ADC_CLKDIV_VAL	239
++#define ARK_TS_DBCNT_VAL	40000
++#define ARK_TS_DETINTER_VAL	130
++
++/* Median-of-4 stability threshold (ADC units) — from TSP_GetXY */
++#define ARK_TS_STABLE_THRESH	80
++
++struct ark1680_ts {
++	struct device *dev;
++	void __iomem *adc_base;
++	void __iomem *sys_base;
++	struct input_dev *input;
++	int irq;
++
++	/* 4-slot circular sample buffer + filter state, mirrors the stock
++	 * point_x[]/point_y[]/count globals in TSP_GetXY. */
++	u32 point_x[4];
++	u32 point_y[4];
++	unsigned int count;
++
++	/* State variables matching stock global symbols */
++	unsigned int cnt;
++	unsigned int tspsta;
++	int tmp_x;
++	int tmp_y;
++	int prev_x;
++	int prev_y;
++};
++
++static void ark1680_ts_sys_setbits(struct ark1680_ts *ts, unsigned int off, u32 bits)
++{
++	u32 v = readl(ts->sys_base + off);
++	writel(v | bits, ts->sys_base + off);
++}
++
++static void ark1680_ts_sys_clrbits(struct ark1680_ts *ts, unsigned int off, u32 bits)
++{
++	u32 v = readl(ts->sys_base + off);
++	writel(v & ~bits, ts->sys_base + off);
++}
++
++static void ark1680_ts_div_adc_clk(struct ark1680_ts *ts, u32 div)
++{
++	u32 v = readl(ts->sys_base + ARK_SYS_ADCCLKDIV);
++
++	v &= ~(0xff00 | 0xfe);
++	v |= (div << 1) & 0xffff;
++	writel(v, ts->sys_base + ARK_SYS_ADCCLKDIV);
++}
++
++/*
++ * Push a new (raw_x, raw_y) sample into the circular buffer and, once
++ * warmed up (5+ samples), return the median-of-4 filtered coordinate and
++ * whether it's stable. enable == false resets the filter (call on
++ * touch-release), matching TSP_GetXY(count=0) in the stock driver.
++ */
++static bool ark1680_ts_get_xy(struct ark1680_ts *ts, bool enable, int *out_x, int *out_y)
++{
++	u32 xs[4], ys[4];
++	u32 tmp;
++	int i, j;
++	unsigned int idx;
++
++	if (!enable) {
++		ts->count = 0;
++		return false;
++	}
++
++	idx = ts->count & 3;
++	ts->point_x[idx] = readl(ts->adc_base + ARK_TS_RAW_X) >> 1;
++	ts->point_y[idx] = readl(ts->adc_base + ARK_TS_RAW_Y) >> 1;
++	ts->count++;
++
++	ark_ts_dbg(ts, "ark1680_ts: sample #%u raw=(%u,%u)\n",
++		   ts->count, ts->point_x[idx], ts->point_y[idx]);
++
++	if (ts->count <= 4) {
++		ark_ts_dbg(ts, "ark1680_ts: warming up (%u/5 samples)\n", ts->count);
++		return false;
++	}
++
++	memcpy(xs, ts->point_x, sizeof(xs));
++	memcpy(ys, ts->point_y, sizeof(ys));
++
++	/* Simple insertion sort, ascending, independently per axis --
++	 * matches the stock compare-swap network (X and Y are not sorted
++	 * jointly, each axis is filtered on its own). */
++	for (i = 1; i < 4; i++) {
++		tmp = xs[i];
++		for (j = i - 1; j >= 0 && xs[j] > tmp; j--)
++			xs[j + 1] = xs[j];
++		xs[j + 1] = tmp;
++
++		tmp = ys[i];
++		for (j = i - 1; j >= 0 && ys[j] > tmp; j--)
++			ys[j + 1] = ys[j];
++		ys[j + 1] = tmp;
++	}
++
++	*out_x = (xs[1] + xs[2] + 1) >> 1;
++	*out_y = (ys[1] + ys[2] + 1) >> 1;
++
++	{
++		bool stable = (xs[2] - xs[1] <= ARK_TS_STABLE_THRESH) &&
++			      (ys[2] - ys[1] <= ARK_TS_STABLE_THRESH);
++
++		ark_ts_dbg(ts, "ark1680_ts: filtered=(%d,%d) spread=(%u,%u) %s\n",
++			   *out_x, *out_y, xs[2] - xs[1], ys[2] - ys[1],
++			   stable ? "stable" : "unstable");
++		return stable;
++	}
++}
++
++static irqreturn_t ark1680_ts_interrupt(int irq, void *dev_id)
++{
++	struct ark1680_ts *ts = dev_id;
++	u32 status = readl(ts->adc_base + ARK_TS_IRQ_STATUS);
++	u32 active_bits = status;
++
++	if (!status)
++		return IRQ_HANDLED;
++
++	ark_ts_dbg(ts, "ark1680_ts: irq status=0x%08x\n", status);
++
++	/* Bits 12 and 13 set together (0x3000) */
++	if ((active_bits & 0x3000) == 0x3000) {
++		ts->cnt = 0;
++		ark1680_ts_get_xy(ts, false, &ts->tmp_x, &ts->tmp_y);
++		if (ts->tspsta == 0) {
++			writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~0x1000,
++			       ts->adc_base + ARK_TS_IRQ_STATUS);
++			active_bits &= ~0x1000;
++			ts->tspsta = 1;
++		} else {
++			writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~0x2000,
++			       ts->adc_base + ARK_TS_IRQ_STATUS);
++			active_bits &= ~0x2000;
++
++			input_report_abs(ts->input, ABS_PRESSURE, 0);
++			input_report_key(ts->input, BTN_TOUCH, 0);
++			input_sync(ts->input);
++
++			ts->tspsta = 0;
++		}
++	}
++
++	/* Bit 12 (0x1000) */
++	if (active_bits & 0x1000) {
++		writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~0x1000,
++		       ts->adc_base + ARK_TS_IRQ_STATUS);
++		active_bits &= ~0x1000;
++		ts->cnt = 0;
++		ark1680_ts_get_xy(ts, false, &ts->tmp_x, &ts->tmp_y);
++		if (ts->tspsta == 0) {
++			ts->tspsta = 1;
++		} else {
++			input_report_abs(ts->input, ABS_PRESSURE, 0);
++			input_report_key(ts->input, BTN_TOUCH, 0);
++			input_sync(ts->input);
++			ts->tspsta = 0;
++		}
++	}
++
++	/* Bit 13 (0x2000) */
++	if (active_bits & 0x2000) {
++		writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~0x2000,
++		       ts->adc_base + ARK_TS_IRQ_STATUS);
++		active_bits &= ~0x2000;
++		ts->cnt = 0;
++		ark1680_ts_get_xy(ts, false, &ts->tmp_x, &ts->tmp_y);
++		ts->tspsta = 0;
++
++		input_report_abs(ts->input, ABS_PRESSURE, 0);
++		input_report_key(ts->input, BTN_TOUCH, 0);
++		input_sync(ts->input);
++	}
++
++	/* Bit 14 (0x4000) */
++	if (active_bits & 0x4000) {
++		writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~0x4000,
++		       ts->adc_base + ARK_TS_IRQ_STATUS);
++		active_bits &= ~0x4000;
++		ts->cnt++;
++		if (ts->cnt < 1) {
++			ark1680_ts_get_xy(ts, false, &ts->tmp_x, &ts->tmp_y);
++		} else {
++			if (ark1680_ts_get_xy(ts, true, &ts->tmp_x, &ts->tmp_y)) {
++				ts->prev_x = ts->tmp_x;
++				ts->prev_y = ts->tmp_y;
++
++				input_report_abs(ts->input, ABS_X, ts->prev_x);
++				input_report_abs(ts->input, ABS_Y, ts->prev_y);
++				input_report_abs(ts->input, ABS_PRESSURE, 4095);
++				input_report_key(ts->input, BTN_TOUCH, 1);
++				input_sync(ts->input);
++			}
++		}
++		ts->tspsta = 2;
++	}
++
++	/* Clear any other leftover bits that were set (bits 0..11, 15) */
++	if (active_bits) {
++		writel(readl(ts->adc_base + ARK_TS_IRQ_STATUS) & ~active_bits,
++		       ts->adc_base + ARK_TS_IRQ_STATUS);
++	}
++
++	return IRQ_HANDLED;
++}
++
++/*
++ * Per-write register tracing for ark1680_setup_tsc(). Gated by the
++ * `debug` param like ark_ts_dbg — originally logged unconditionally
++ * (11 lines every probe/boot) after v7 hardware testing showed SYS
++ * clken/padcfg reading back as 0xffffffff (bus-fault pattern) post-setup,
++ * to isolate exactly which write in the sequence causes it (see
++ * docs/ARK1680_TS_REVERSE_ENGINEERING.md "Hardware-tested"). That
++ * bus-fault issue is resolved; re-enable via
++ * `echo 1 > /sys/module/ark1680_ts/parameters/debug` before probing
++ * (e.g. `modprobe -r ark1680_ts; echo 1 > .../debug; modprobe ark1680_ts`)
++ * if this level of setup-sequence detail is needed again.
++ */
++static void ark1680_ts_trace(struct ark1680_ts *ts, const char *step)
++{
++	ark_ts_dbg(ts,
++		   "setup[%-18s]: ADC[en=0x%08x cfg=0x%08x] SYS[clken=0x%08x padcfg=0x%08x clkdiv=0x%08x pmux0=0x%08x pmux1=0x%08x]\n",
++		   step,
++		   readl(ts->adc_base + ARK_TS_CH_ENABLE),
++		   readl(ts->adc_base + ARK_TS_CH_CONFIG),
++		   readl(ts->sys_base + ARK_SYS_CLKEN),
++		   readl(ts->sys_base + ARK_SYS_PADCFG),
++		   readl(ts->sys_base + ARK_SYS_ADCCLKDIV),
++		   readl(ts->sys_base + ARK_SYS_PINMUX0),
++		   readl(ts->sys_base + ARK_SYS_PINMUX1));
++}
++
++static void ark1680_setup_tsc(struct ark1680_ts *ts)
++{
++	ark1680_ts_trace(ts, "initial");
++
++	ark1680_ts_div_adc_clk(ts, ARK_TS_ADC_CLKDIV_VAL);
++	ark1680_ts_trace(ts, "after clkdiv");
++
++	ark1680_ts_sys_setbits(ts, ARK_SYS_CLKEN, BIT(3));
++	ark1680_ts_trace(ts, "after clken OR");
++
++	ark1680_ts_sys_setbits(ts, ARK_SYS_PADCFG, BIT(11));
++	ark1680_ts_trace(ts, "after padcfg OR");
++
++	ark1680_ts_sys_clrbits(ts, ARK_SYS_PINMUX0, BIT(22));
++	ark1680_ts_trace(ts, "after pinmux0 clr");
++
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(0),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) & ~0x7e,
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	ark1680_ts_trace(ts, "after ch_enable#1");
++
++	writel(7, ts->adc_base + ARK_TS_CH_CONFIG);
++	writel(0, ts->adc_base + ARK_TS_IRQ_STATUS);
++	ark1680_ts_trace(ts, "after cfg/irqclr");
++
++	writel(ARK_TS_DBCNT_VAL, ts->adc_base + ARK_TS_DBCNT);
++	writel(ARK_TS_DETINTER_VAL, ts->adc_base + ARK_TS_DETINTER);
++	ark1680_ts_trace(ts, "after dbcnt/detint");
++
++	ark1680_ts_sys_clrbits(ts, ARK_SYS_PINMUX1, BIT(14));
++	ark1680_ts_trace(ts, "after pinmux1 clr");
++
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(8),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(9),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(10),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(11),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	ark1680_ts_trace(ts, "after ch_enable#2");
++
++	/* Enable_ADC_Channel(2) — enable the touch X/Y sampling channel. */
++	writel(readl(ts->adc_base + ARK_TS_CH_ENABLE) | BIT(2),
++	       ts->adc_base + ARK_TS_CH_ENABLE);
++	writel(readl(ts->adc_base + ARK_TS_CH_CONFIG) & ~0x7000,
++	       ts->adc_base + ARK_TS_CH_CONFIG);
++	ark1680_ts_trace(ts, "final");
++}
++
++static int ark1680_ts_probe(struct platform_device *pdev)
++{
++	struct ark1680_ts *ts;
++	struct resource *res;
++	int error;
++
++	ts = devm_kzalloc(&pdev->dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->dev = &pdev->dev;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res) {
++		dev_err(ts->dev, "probe: Can't get memory resource\n");
++		return -ENODEV;
++	}
++	dev_info(ts->dev, "probe: ADC/TSC MEM resource %pR\n", res);
++
++	ts->adc_base = devm_ioremap_resource(&pdev->dev, res);
++	if (IS_ERR(ts->adc_base)) {
++		dev_err(ts->dev, "probe: Can't map ADC/TSC registers (%ld)\n",
++			PTR_ERR(ts->adc_base));
++		return PTR_ERR(ts->adc_base);
++	}
++
++	ts->irq = platform_get_irq(pdev, 0);
++	if (ts->irq < 0) {
++		dev_err(ts->dev, "probe: Can't get interrupt resource (%d)\n", ts->irq);
++		return ts->irq;
++	}
++	dev_info(ts->dev, "probe: irq=%d\n", ts->irq);
++
++	/* Shared SoC syscon/pinmux block — fixed physical address, same as
++	 * the stock driver (see file header). */
++	ts->sys_base = devm_ioremap(&pdev->dev, ARK_SYS_MMIO_PHYS, ARK_SYS_MMIO_SIZE);
++	if (!ts->sys_base) {
++		dev_err(ts->dev, "probe: Can't map syscon/pinmux registers at 0x%x\n",
++			ARK_SYS_MMIO_PHYS);
++		return -ENOMEM;
++	}
++	dev_info(ts->dev, "probe: mapped syscon/pinmux block at phys 0x%x, size 0x%x\n",
++		 ARK_SYS_MMIO_PHYS, ARK_SYS_MMIO_SIZE);
++
++	ts->input = devm_input_allocate_device(&pdev->dev);
++	if (!ts->input) {
++		dev_err(ts->dev, "probe: failed allocating input device\n");
++		return -ENOMEM;
++	}
++
++	ts->input->name = "ark1680-ts";
++	ts->input->phys = "ark1680/input0";
++	ts->input->id.bustype = BUS_HOST;
++	ts->input->dev.parent = &pdev->dev;
++
++	__set_bit(EV_ABS, ts->input->evbit);
++	__set_bit(EV_KEY, ts->input->evbit);
++	__set_bit(BTN_TOUCH, ts->input->keybit);
++	input_set_abs_params(ts->input, ABS_X, 0, 800, 0, 0);
++	input_set_abs_params(ts->input, ABS_Y, 0, 480, 0, 0);
++	input_set_abs_params(ts->input, ABS_PRESSURE, 0, 4095, 0, 0);
++
++	input_set_drvdata(ts->input, ts);
++	platform_set_drvdata(pdev, ts);
++
++	ark1680_setup_tsc(ts);
++
++	error = devm_request_threaded_irq(&pdev->dev, ts->irq, NULL,
++					   ark1680_ts_interrupt,
++					   IRQF_ONESHOT, "ark1680_ts", ts);
++	if (error) {
++		dev_err(ts->dev, "probe: failed requesting irq %d (%d)\n", ts->irq, error);
++		return error;
++	}
++
++	error = input_register_device(ts->input);
++	if (error) {
++		dev_err(ts->dev, "probe: failed registering input device (%d)\n", error);
++		return error;
++	}
++
++	dev_info(ts->dev, "ARK1680 resistive touchscreen registered, irq=%d, debug=%d\n",
++		 ts->irq, ark1680_ts_debug);
++	return 0;
++}
++
++static const struct of_device_id ark1680_ts_match[] = {
++	{ .compatible = "arkmicro,ark1680-ts", },
++	{ },
++};
++MODULE_DEVICE_TABLE(of, ark1680_ts_match);
++
++static struct platform_driver ark1680_ts_driver = {
++	.probe = ark1680_ts_probe,
++	.driver = {
++		.name = "ark1680-ts",
++		.of_match_table = ark1680_ts_match,
++	},
++};
++module_platform_driver(ark1680_ts_driver);
++
++MODULE_AUTHOR("Reconstructed from stock ark1680_ts.ko disassembly");
++MODULE_DESCRIPTION("ARK1680 resistive ADC touchscreen driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/mtd/nand/raw/Kconfig b/drivers/mtd/nand/raw/Kconfig
+index 2aba02ebe..c4663d0d3 100644
+--- a/drivers/mtd/nand/raw/Kconfig
++++ b/drivers/mtd/nand/raw/Kconfig
+@@ -444,6 +444,15 @@ config MTD_NAND_LOONGSON
+ 	help
+ 	  Enables support for NAND controller on Loongson family chips.
+ 
++config MTD_NAND_ARKMICRO
++	tristate "Arkmicro ARK1668 NAND controller"
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	depends on HAS_IOMEM
++	help
++	  Enables support for the NAND controller of the Arkmicro ARK1668.
++	  The flash is read-only unless one partition is unlocked at boot with
++	  ark_nand.unlock=<partition>.
++
+ comment "Misc"
+ 
+ config MTD_SM_COMMON
+diff --git a/drivers/mtd/nand/raw/Makefile b/drivers/mtd/nand/raw/Makefile
+index 619760138..2b139b9b4 100644
+--- a/drivers/mtd/nand/raw/Makefile
++++ b/drivers/mtd/nand/raw/Makefile
+@@ -52,6 +52,7 @@ obj-$(CONFIG_MTD_NAND_TEGRA)		+= tegra_nand.o
+ obj-$(CONFIG_MTD_NAND_STM32_FMC2)	+= stm32_fmc2_nand.o
+ obj-$(CONFIG_MTD_NAND_MESON)		+= meson_nand.o
+ obj-$(CONFIG_MTD_NAND_CADENCE)		+= cadence-nand-controller.o
++obj-$(CONFIG_MTD_NAND_ARKMICRO)		+= ark_nand.o
+ obj-$(CONFIG_MTD_NAND_ARASAN)		+= arasan-nand-controller.o
+ obj-$(CONFIG_MTD_NAND_INTEL_LGM)	+= intel-nand-controller.o
+ obj-$(CONFIG_MTD_NAND_ROCKCHIP)		+= rockchip-nand-controller.o
+diff --git a/drivers/mtd/nand/raw/ark_nand.c b/drivers/mtd/nand/raw/ark_nand.c
+new file mode 100644
+index 000000000..d766ff023
+--- /dev/null
++++ b/drivers/mtd/nand/raw/ark_nand.c
+@@ -0,0 +1,846 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Arkmicro ARK1668 NAND flash controller driver
++ *
++ * On the Limcet P305 box this flash holds the only copy of the stock firmware,
++ * so this driver is read-only unless told otherwise at boot:
++ *
++ * - Every partition is registered without MTD_WRITEABLE.
++ * - ark_nfc_exec_op(), the one place where commands are sent to the chip, only
++ *   passes commands known to be harmless. Program and erase commands are
++ *   refused whoever sends them, including the bad-block code in the NAND core.
++ * - Bad blocks are never marked, and bad-block tables are never written.
++ *
++ * Booting with ark_nand.unlock=<partition> allows program and erase commands
++ * inside that one partition. The five partitions the box needs to start
++ * (loader, U-Boot, its backup, its environment and arkdata) can't be unlocked,
++ * nor can the area after the last one in stock's table.
++ */
++
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/iopoll.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/moduleparam.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/mtd/rawnand.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/sizes.h>
++#include <linux/unaligned.h>
++
++/* NAND flash controller */
++#define ARK_NAND_CR			0x00
++#define  NAND_CR_CS_MASK		(0x3 << 23)
++#define ARK_NAND_CLE_WR			0x04
++#define ARK_NAND_ALE_WR			0x08
++#define ARK_NAND_STATUS_RD		0x10	/* one byte from the chip */
++#define ARK_NAND_DATA			0x14	/* four bytes to or from the chip */
++#define ARK_NAND_TX_FIFO		0x18	/* one ECC step, through the encoder */
++#define ARK_NAND_RX_FIFO		0x1c	/* one ECC step, through the decoder */
++#define ARK_NAND_WRBLK_START		0x20
++#define ARK_NAND_RDBLK_START		0x24
++
++/* BCH engine */
++#define ARK_BCH_ENCODE_RESULT(i)	(0x1d0 + 4 * (i))
++#define ARK_BCH_DECODE_STATUS		0x278
++#define  BCH_DECODE_BUSY		BIT(0)
++#define  BCH_DECODE_NO_ERROR		BIT(1)
++#define  BCH_DECODE_UNCORRECTABLE	BIT(2)
++#define ARK_BCH_CR			0x27c
++#define  BCH_CR_SECTOR_MODE		BIT(8)
++#define  BCH_CR_SECTOR_LENGTH		BIT(7)
++#define  BCH_CR_STRENGTH_7BIT		(0 << 4)
++#define  BCH_CR_ENCODER_RESET		BIT(3)
++#define  BCH_CR_DECODER_RESET		BIT(2)
++#define  BCH_CR_SOFT_ECC_ENABLE		BIT(1)
++#define  BCH_CR_BCH_ENABLE		BIT(0)
++#define ARK_BCH_NAND_STATUS		0x280
++#define  BCH_NAND_FSM_MASK		GENMASK(5, 0)
++#define  BCH_NAND_READY			BIT(6)	/* chip 0 */
++#define  BCH_NAND_FIFO_MASK		GENMASK(17, 14)
++#define ARK_BCH_INT			0x288
++#define  BCH_INT_DECODE_END		BIT(1)
++#define  BCH_INT_ENCODE_END		BIT(0)
++#define ARK_BCH_ERROR_ADDR(i)		(0x29c + 4 * (i))
++
++/*
++ * The format the stock firmware wrote: two steps of 1024 bytes a page, each
++ * protected by a 7-bit BCH code that takes 13 bytes, one after the other from
++ * byte 3 of the spare area. Checked against the stock 3.4 kernel's code.
++ */
++#define ARK_ECC_SIZE			1024
++#define ARK_ECC_BYTES			13
++#define ARK_ECC_STRENGTH		7
++#define ARK_ECC_OOB_OFFSET		3
++#define ARK_ECC_WORDS			4	/* registers holding one code */
++#define ARK_ECC_ERROR_WORDS		4	/* registers holding error positions */
++
++#define ARK_NFC_TIMEOUT_US		100000
++#define ARK_NAND_READY_TIMEOUT_MS	400
++
++struct ark_nfc {
++	struct nand_controller		controller;
++	struct nand_chip		chip;
++	struct device			*dev;
++	void __iomem			*regs;
++
++	/* Pages that may be programmed or erased; none if they are equal. */
++	unsigned int			unlock_start;
++	unsigned int			unlock_end;
++	/* An allowed program operation has started and not finished. */
++	bool				programming;
++};
++
++/*
++ * The stock layout, fixed here so that nothing on the kernel command line can
++ * move an unlocked partition's borders.
++ */
++static const struct mtd_partition ark_nand_partitions[] = {
++	{ .name = "S-Loader",		.offset = 0x0000000, .size = SZ_128K },
++	{ .name = "U-boot",		.offset = 0x0020000, .size = SZ_512K },
++	{ .name = "U-boot_back",	.offset = 0x00a0000, .size = SZ_512K },
++	{ .name = "U-boot-Env",		.offset = 0x0120000, .size = SZ_256K },
++	{ .name = "arkdata",		.offset = 0x0160000, .size = SZ_256K },
++	{ .name = "kernel",		.offset = 0x01a0000, .size = SZ_4M },
++	{ .name = "rootfs",		.offset = 0x05a0000, .size = 106 * SZ_1M },
++	{ .name = "userdata",		.offset = 0x6fa0000, .size = 6 * SZ_1M },
++	{ .name = "bootlogo",		.offset = 0x75a0000, .size = SZ_512K },
++	{ .name = "bootanimation",	.offset = 0x7620000, .size = 3 * SZ_1M },
++	{ .name = "reversingtrack",	.offset = 0x7920000, .size = 3 * SZ_1M },
++	{ .name = "Unicode",		.offset = 0x7c20000, .size = SZ_256K },
++	/* not in stock's table: free space, and stock's bad block tables */
++	{ .name = "reserved",		.offset = 0x7c60000, .size = 0x3a0000 },
++};
++
++/* The first partitions, which are never unlocked */
++#define ARK_NAND_NUM_PROTECTED		5
++#define ARK_NAND_PROTECTED_END		0x01a0000
++
++static char *unlock;
++module_param(unlock, charp, 0444);
++MODULE_PARM_DESC(unlock, "Name of the one partition that may be written (default: none)");
++
++static inline struct ark_nfc *to_ark_nfc(struct nand_chip *chip)
++{
++	return container_of(chip, struct ark_nfc, chip);
++}
++
++static bool ark_nfc_pages_unlocked(struct ark_nfc *nfc, unsigned int page,
++				   unsigned int count)
++{
++	return page >= nfc->unlock_start && page < nfc->unlock_end &&
++	       count <= nfc->unlock_end - page;
++}
++
++/*
++ * Decide whether an operation may be sent to the chip. Everything that isn't
++ * known to leave the flash alone is refused, except programming and erasing
++ * inside the unlocked partition.
++ */
++static bool ark_nfc_op_allowed(struct ark_nfc *nfc, const struct nand_operation *op)
++{
++	unsigned int pages_per_block = BIT(nfc->chip.phys_erase_shift - nfc->chip.page_shift);
++	const struct nand_op_instr *instr = op->instrs;
++	const struct nand_op_instr *end = op->instrs + op->ninstrs;
++	const struct nand_op_instr *addr;
++	bool programming = nfc->programming;
++	unsigned int page;
++	u8 opcode;
++
++	nfc->programming = false;
++
++	/* The data of a program operation can come on its own */
++	if (instr->type != NAND_OP_CMD_INSTR) {
++		for (; instr < end; instr++) {
++			if (instr->type == NAND_OP_CMD_INSTR ||
++			    instr->type == NAND_OP_ADDR_INSTR)
++				return false;
++			if (instr->type == NAND_OP_DATA_OUT_INSTR && !programming)
++				return false;
++		}
++		nfc->programming = programming;
++		return true;
++	}
++
++	opcode = instr->ctx.cmd.opcode;
++	addr = instr + 1;
++
++	switch (opcode) {
++	case NAND_CMD_SEQIN:
++		/* two column cycles, then the page */
++		if (addr >= end || addr->type != NAND_OP_ADDR_INSTR ||
++		    addr->ctx.addr.naddrs < 4 || addr->ctx.addr.naddrs > 5)
++			return false;
++		page = get_unaligned_le16(addr->ctx.addr.addrs + 2);
++		if (addr->ctx.addr.naddrs == 5)
++			page |= addr->ctx.addr.addrs[4] << 16;
++		if (!ark_nfc_pages_unlocked(nfc, page, 1))
++			return false;
++
++		nfc->programming = true;
++		for (instr = addr + 1; instr < end; instr++) {
++			if (instr->type == NAND_OP_ADDR_INSTR)
++				return false;
++			if (instr->type != NAND_OP_CMD_INSTR)
++				continue;
++			if (instr->ctx.cmd.opcode != NAND_CMD_PAGEPROG)
++				return false;
++			nfc->programming = false;
++		}
++		return true;
++
++	case NAND_CMD_PAGEPROG:
++		if (!programming)
++			return false;
++		break;
++
++	case NAND_CMD_ERASE1:
++		if (op->ninstrs < 3 || addr->type != NAND_OP_ADDR_INSTR ||
++		    addr->ctx.addr.naddrs < 2 || addr->ctx.addr.naddrs > 3)
++			return false;
++		page = get_unaligned_le16(addr->ctx.addr.addrs);
++		if (addr->ctx.addr.naddrs == 3)
++			page |= addr->ctx.addr.addrs[2] << 16;
++		page = round_down(page, pages_per_block);
++		if (!ark_nfc_pages_unlocked(nfc, page, pages_per_block))
++			return false;
++		if (addr[1].type != NAND_OP_CMD_INSTR ||
++		    addr[1].ctx.cmd.opcode != NAND_CMD_ERASE2)
++			return false;
++		instr = addr + 1;
++		break;
++
++	case NAND_CMD_READ0:
++	case NAND_CMD_RNDOUT:
++	case NAND_CMD_READID:
++	case NAND_CMD_STATUS:
++	case NAND_CMD_RESET:
++	case NAND_CMD_PARAM:
++	case NAND_CMD_GET_FEATURES:
++		break;
++
++	default:
++		return false;
++	}
++
++	/* Only the second half of a read may follow, and no data goes out */
++	for (instr++; instr < end; instr++) {
++		if (instr->type == NAND_OP_DATA_OUT_INSTR)
++			return false;
++		if (instr->type != NAND_OP_CMD_INSTR)
++			continue;
++		if (instr->ctx.cmd.opcode != NAND_CMD_READSTART &&
++		    instr->ctx.cmd.opcode != NAND_CMD_RNDOUTSTART)
++			return false;
++	}
++
++	return true;
++}
++
++/* The chip is read and written four bytes at a time, also for a shorter rest */
++static void ark_nfc_read_words(struct ark_nfc *nfc, unsigned int reg, u8 *buf,
++			       unsigned int len)
++{
++	__le32 val;
++
++	for (; len >= 4; len -= 4, buf += 4)
++		put_unaligned_le32(readl(nfc->regs + reg), buf);
++
++	if (len) {
++		val = cpu_to_le32(readl(nfc->regs + reg));
++		memcpy(buf, &val, len);
++	}
++}
++
++static void ark_nfc_write_words(struct ark_nfc *nfc, unsigned int reg,
++				const u8 *buf, unsigned int len)
++{
++	__le32 val = cpu_to_le32(0xffffffff);
++
++	for (; len >= 4; len -= 4, buf += 4)
++		writel(get_unaligned_le32(buf), nfc->regs + reg);
++
++	if (len) {
++		memcpy(&val, buf, len);
++		writel(le32_to_cpu(val), nfc->regs + reg);
++	}
++}
++
++static int ark_nfc_wait(struct ark_nfc *nfc, unsigned int reg, u32 mask, u32 want)
++{
++	u32 val;
++	int ret;
++
++	ret = readl_poll_timeout(nfc->regs + reg, val, (val & mask) == want,
++				 0, ARK_NFC_TIMEOUT_US);
++	if (ret)
++		dev_err(nfc->dev, "timeout, register %#x is %#x\n", reg, val);
++	return ret;
++}
++
++static int ark_nfc_wait_chip(struct ark_nfc *nfc, unsigned int timeout_ms)
++{
++	u32 val;
++
++	timeout_ms = max(timeout_ms, ARK_NAND_READY_TIMEOUT_MS);
++	return readl_poll_timeout(nfc->regs + ARK_BCH_NAND_STATUS, val,
++				  val & BCH_NAND_READY, 10, timeout_ms * 1000);
++}
++
++static int ark_nfc_exec_op(struct nand_chip *chip, const struct nand_operation *op,
++			   bool check_only)
++{
++	struct ark_nfc *nfc = to_ark_nfc(chip);
++	const struct nand_op_instr *instr;
++	unsigned int i, j;
++	int ret;
++
++	if (check_only) {
++		/* the core asks this about cached reads, which aren't handled */
++		for (i = 0; i < op->ninstrs; i++) {
++			instr = &op->instrs[i];
++			if (instr->type == NAND_OP_CMD_INSTR &&
++			    (instr->ctx.cmd.opcode == NAND_CMD_READCACHESEQ ||
++			     instr->ctx.cmd.opcode == NAND_CMD_READCACHEEND))
++				return -EOPNOTSUPP;
++		}
++		return 0;
++	}
++
++	if (!op->ninstrs || !ark_nfc_op_allowed(nfc, op)) {
++		dev_err_ratelimited(nfc->dev, "refused command %#x: the flash is write-protected\n",
++				    op->ninstrs && op->instrs[0].type == NAND_OP_CMD_INSTR ?
++				    op->instrs[0].ctx.cmd.opcode : 0);
++		return -EROFS;
++	}
++
++	for (i = 0; i < op->ninstrs; i++) {
++		instr = &op->instrs[i];
++
++		switch (instr->type) {
++		case NAND_OP_CMD_INSTR:
++			writeb(instr->ctx.cmd.opcode, nfc->regs + ARK_NAND_CLE_WR);
++			break;
++		case NAND_OP_ADDR_INSTR:
++			for (j = 0; j < instr->ctx.addr.naddrs; j++)
++				writeb(instr->ctx.addr.addrs[j],
++				       nfc->regs + ARK_NAND_ALE_WR);
++			break;
++		case NAND_OP_DATA_IN_INSTR:
++			if (instr->ctx.data.force_8bit) {
++				u8 *buf = instr->ctx.data.buf.in;
++
++				for (j = 0; j < instr->ctx.data.len; j++)
++					buf[j] = readb(nfc->regs + ARK_NAND_STATUS_RD);
++			} else {
++				ark_nfc_read_words(nfc, ARK_NAND_DATA,
++						   instr->ctx.data.buf.in,
++						   instr->ctx.data.len);
++			}
++			break;
++		case NAND_OP_DATA_OUT_INSTR:
++			ark_nfc_write_words(nfc, ARK_NAND_DATA,
++					    instr->ctx.data.buf.out,
++					    instr->ctx.data.len);
++			break;
++		case NAND_OP_WAITRDY_INSTR:
++			/* let the chip pull the line low first */
++			ndelay(100);
++			ret = ark_nfc_wait_chip(nfc, instr->ctx.waitrdy.timeout_ms);
++			if (ret) {
++				dev_err(nfc->dev, "the chip stays busy\n");
++				return ret;
++			}
++			break;
++		}
++
++		if (instr->delay_ns)
++			ndelay(instr->delay_ns);
++	}
++
++	return 0;
++}
++
++static void ark_bch_disable(struct ark_nfc *nfc)
++{
++	writel(readl(nfc->regs + ARK_BCH_CR) & ~BCH_CR_BCH_ENABLE,
++	       nfc->regs + ARK_BCH_CR);
++}
++
++/* Reset one half of the BCH engine and switch it on */
++static void ark_bch_enable(struct ark_nfc *nfc, u32 reset)
++{
++	void __iomem *cr = nfc->regs + ARK_BCH_CR;
++
++	writel(readl(cr) | BCH_CR_SECTOR_MODE, cr);
++	writel(readl(cr) | reset, cr);
++	writel(readl(cr) & ~reset, cr);
++	writel(readl(cr) | BCH_CR_SOFT_ECC_ENABLE | BCH_CR_BCH_ENABLE, cr);
++}
++
++/*
++ * Correct one step with what the decoder found.
++ * Returns the number of corrected bits in the data, or -EBADMSG.
++ */
++static int ark_bch_correct(struct ark_nfc *nfc, u8 *data)
++{
++	unsigned int i, half, byte;
++	int bitflips = 0;
++	u32 status, val;
++	int ret;
++
++	ret = ark_nfc_wait(nfc, ARK_BCH_DECODE_STATUS, BCH_DECODE_BUSY, 0);
++	if (ret)
++		return ret;
++
++	status = readl(nfc->regs + ARK_BCH_DECODE_STATUS);
++	if (status & BCH_DECODE_NO_ERROR)
++		return 0;
++
++	if (status & BCH_DECODE_UNCORRECTABLE) {
++		ark_bch_disable(nfc);
++		return -EBADMSG;
++	}
++
++	/* Each register holds two 14-bit positions: 11 bits byte, 3 bits bit */
++	for (i = 0; i < ARK_ECC_ERROR_WORDS; i++) {
++		val = readl(nfc->regs + ARK_BCH_ERROR_ADDR(i));
++		for (half = 0; half < 2; half++, val >>= 14) {
++			byte = (val & 0x3ff8) >> 3;
++			/* beyond the data: an error in the code, or none */
++			if (byte < ARK_ECC_SIZE) {
++				data[byte] ^= BIT(val & 0x7);
++				bitflips++;
++			}
++		}
++	}
++
++	return bitflips;
++}
++
++static int ark_nand_read_page(struct nand_chip *chip, u8 *buf, int oob_required,
++			      int page)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	struct ark_nfc *nfc = to_ark_nfc(chip);
++	unsigned int max_bitflips = 0;
++	int ret, step;
++
++	ret = nand_read_page_op(chip, page, 0, NULL, 0);
++	if (ret)
++		return ret;
++
++	for (step = 0; step < chip->ecc.steps; step++) {
++		unsigned int ecc_pos = ARK_ECC_OOB_OFFSET + step * ARK_ECC_BYTES;
++		u8 *data = buf + step * ARK_ECC_SIZE;
++		u8 *ecc = chip->oob_poi + ecc_pos;
++
++		if (step) {
++			ret = nand_change_read_column_op(chip, step * ARK_ECC_SIZE,
++							 NULL, 0, false);
++			if (ret)
++				goto out;
++		}
++
++		ark_bch_enable(nfc, BCH_CR_DECODER_RESET);
++		writel(1, nfc->regs + ARK_NAND_RDBLK_START);
++		ark_nfc_read_words(nfc, ARK_NAND_RX_FIFO, data, ARK_ECC_SIZE);
++
++		ret = ark_nfc_wait(nfc, ARK_BCH_INT, BCH_INT_DECODE_END,
++				   BCH_INT_DECODE_END);
++		if (ret)
++			goto out;
++		writel(1, nfc->regs + ARK_BCH_INT);
++
++		/* the decoder starts once it has seen the code go by */
++		ret = nand_change_read_column_op(chip, mtd->writesize + ecc_pos,
++						 ecc, ARK_ECC_BYTES, false);
++		if (ret)
++			goto out;
++
++		ret = ark_bch_correct(nfc, data);
++		if (ret == -EBADMSG)
++			/* An erased step has no valid code; that's no error */
++			ret = nand_check_erased_ecc_chunk(data, ARK_ECC_SIZE,
++							  ecc, ARK_ECC_BYTES,
++							  NULL, 0,
++							  ARK_ECC_STRENGTH);
++		if (ret == -EBADMSG) {
++			mtd->ecc_stats.failed++;
++		} else if (ret < 0) {
++			goto out;
++		} else {
++			mtd->ecc_stats.corrected += ret;
++			max_bitflips = max_t(unsigned int, max_bitflips, ret);
++		}
++	}
++
++	ret = 0;
++out:
++	writel(1, nfc->regs + ARK_BCH_INT);
++	ark_bch_disable(nfc);
++	if (ret)
++		return ret;
++
++	if (oob_required) {
++		ret = nand_change_read_column_op(chip, mtd->writesize, chip->oob_poi,
++						 mtd->oobsize, false);
++		if (ret)
++			return ret;
++	}
++
++	return max_bitflips;
++}
++
++static int ark_nand_read_page_raw(struct nand_chip *chip, u8 *buf, int oob_required,
++				  int page)
++{
++	ark_bch_disable(to_ark_nfc(chip));
++	return nand_read_page_raw(chip, buf, oob_required, page);
++}
++
++/*
++ * The spare area is one piece after the page's data: the page is NOT split into
++ * data and code by turns, as the core assumes for "hw_syndrome". Reading it
++ * with the core's function for that layout looks for the factory's bad-block
++ * marks in the middle of the data and "finds" about 417 bad blocks where there
++ * is one.
++ */
++static int ark_nand_read_oob(struct nand_chip *chip, int page)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	int ret;
++
++	ret = nand_read_page_op(chip, page, 0, NULL, 0);
++	if (ret)
++		return ret;
++
++	return nand_change_read_column_op(chip, mtd->writesize, chip->oob_poi,
++					  mtd->oobsize, false);
++}
++
++/*
++ * Only ever gets past nand_prog_page_begin_op() in the unlocked partition, see
++ * ark_nfc_op_allowed().
++ */
++static int ark_nand_write_page(struct nand_chip *chip, const u8 *buf,
++			       int oob_required, int page)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	struct ark_nfc *nfc = to_ark_nfc(chip);
++	u8 *ecc = chip->oob_poi + ARK_ECC_OOB_OFFSET;
++	int ret, step, i;
++
++	ret = nand_prog_page_begin_op(chip, page, 0, NULL, 0);
++	if (ret)
++		return ret;
++
++	for (step = 0; step < chip->ecc.steps; step++) {
++		ark_bch_enable(nfc, BCH_CR_ENCODER_RESET);
++		writel(1, nfc->regs + ARK_NAND_WRBLK_START);
++		ark_nfc_write_words(nfc, ARK_NAND_TX_FIFO,
++				    buf + step * ARK_ECC_SIZE, ARK_ECC_SIZE);
++
++		ret = ark_nfc_wait(nfc, ARK_BCH_INT, BCH_INT_ENCODE_END,
++				   BCH_INT_ENCODE_END);
++		if (ret)
++			goto abort;
++		writel(1, nfc->regs + ARK_BCH_INT);
++		ark_bch_disable(nfc);
++
++		/* let the last data reach the chip */
++		ret = ark_nfc_wait(nfc, ARK_BCH_NAND_STATUS, BCH_NAND_FIFO_MASK, 0);
++		if (!ret)
++			ret = ark_nfc_wait(nfc, ARK_BCH_NAND_STATUS, BCH_NAND_FSM_MASK, 0);
++		if (ret)
++			goto abort;
++
++		/*
++		 * The stock kernel stores all 16 bytes of the registers, so the
++		 * second step's last three end up in bytes 29 to 31 of the spare
++		 * area. Do the same.
++		 */
++		for (i = 0; i < ARK_ECC_WORDS; i++)
++			put_unaligned_le32(readl(nfc->regs + ARK_BCH_ENCODE_RESULT(i)),
++					   ecc + step * ARK_ECC_BYTES + 4 * i);
++	}
++
++	ret = nand_write_data_op(chip, chip->oob_poi, mtd->oobsize, false);
++	if (ret)
++		goto abort;
++
++	return nand_prog_page_end_op(chip);
++
++abort:
++	/* Without PAGEPROG nothing is stored; a reset drops the loaded data */
++	ark_bch_disable(nfc);
++	nand_reset_op(chip);
++	return ret;
++}
++
++static int ark_nand_write_page_raw(struct nand_chip *chip, const u8 *buf,
++				   int oob_required, int page)
++{
++	ark_bch_disable(to_ark_nfc(chip));
++	return nand_write_page_raw(chip, buf, oob_required, page);
++}
++
++static int ark_nand_write_oob(struct nand_chip *chip, int page)
++{
++	ark_bch_disable(to_ark_nfc(chip));
++	return nand_write_oob_std(chip, page);
++}
++
++static int ark_nand_ooblayout_ecc(struct mtd_info *mtd, int section,
++				  struct mtd_oob_region *oobregion)
++{
++	struct nand_chip *chip = mtd_to_nand(mtd);
++
++	if (section >= chip->ecc.steps)
++		return -ERANGE;
++
++	oobregion->offset = ARK_ECC_OOB_OFFSET + section * ARK_ECC_BYTES;
++	oobregion->length = ARK_ECC_BYTES;
++
++	return 0;
++}
++
++static int ark_nand_ooblayout_free(struct mtd_info *mtd, int section,
++				   struct mtd_oob_region *oobregion)
++{
++	if (section)
++		return -ERANGE;
++
++	oobregion->offset = 32;
++	oobregion->length = 32;
++
++	return 0;
++}
++
++static const struct mtd_ooblayout_ops ark_nand_ooblayout_ops = {
++	.ecc = ark_nand_ooblayout_ecc,
++	.free = ark_nand_ooblayout_free,
++};
++
++/*
++ * The stock kernel's bad-block tables, for reading only: without
++ * NAND_BBT_WRITE the core never writes a table, but builds one in memory from
++ * the factory's marks if it finds none. Used if the device tree has
++ * nand-on-flash-bbt.
++ */
++#define ARK_BBT_OPTIONS	(NAND_BBT_LASTBLOCK | NAND_BBT_CREATE | NAND_BBT_2BIT | \
++			 NAND_BBT_VERSION | NAND_BBT_PERCHIP)
++
++static u8 ark_bbt_pattern[] = { 'B', 'b', 't', '0' };
++static u8 ark_bbt_mirror_pattern[] = { '1', 't', 'b', 'B' };
++
++static struct nand_bbt_descr ark_bbt_main_descr = {
++	.options = ARK_BBT_OPTIONS,
++	.offs = 55,
++	.len = 4,
++	.veroffs = 59,
++	.maxblocks = 4,
++	.pattern = ark_bbt_pattern,
++};
++
++static struct nand_bbt_descr ark_bbt_mirror_descr = {
++	.options = ARK_BBT_OPTIONS,
++	.offs = 55,
++	.len = 4,
++	.veroffs = 59,
++	.maxblocks = 4,
++	.pattern = ark_bbt_mirror_pattern,
++};
++
++static int ark_nand_attach_chip(struct nand_chip *chip)
++{
++	struct mtd_info *mtd = nand_to_mtd(chip);
++	struct ark_nfc *nfc = to_ark_nfc(chip);
++	struct nand_ecc_ctrl *ecc = &chip->ecc;
++
++	if (mtd->writesize != SZ_2K || mtd->oobsize != 64 ||
++	    mtd->erasesize != SZ_128K || (chip->options & NAND_BUSWIDTH_16)) {
++		dev_err(nfc->dev, "unsupported chip: %u+%u byte pages, %u byte blocks\n",
++			mtd->writesize, mtd->oobsize, mtd->erasesize);
++		return -EOPNOTSUPP;
++	}
++
++	if (chip->bbt_options & NAND_BBT_USE_FLASH) {
++		chip->bbt_options &= ~NAND_BBT_NO_OOB;
++		chip->bbt_td = &ark_bbt_main_descr;
++		chip->bbt_md = &ark_bbt_mirror_descr;
++	}
++
++	chip->options |= NAND_NO_SUBPAGE_WRITE;
++
++	ecc->engine_type = NAND_ECC_ENGINE_TYPE_ON_HOST;
++	/* the device tree says "hw_syndrome", but see ark_nand_read_oob() */
++	ecc->placement = NAND_ECC_PLACEMENT_OOB;
++	ecc->size = ARK_ECC_SIZE;
++	ecc->bytes = ARK_ECC_BYTES;
++	ecc->strength = ARK_ECC_STRENGTH;
++	ecc->read_page = ark_nand_read_page;
++	ecc->read_page_raw = ark_nand_read_page_raw;
++	ecc->read_oob = ark_nand_read_oob;
++	ecc->read_oob_raw = ark_nand_read_oob;
++	ecc->write_page = ark_nand_write_page;
++	ecc->write_page_raw = ark_nand_write_page_raw;
++	ecc->write_oob = ark_nand_write_oob;
++	ecc->write_oob_raw = ark_nand_write_oob;
++	mtd_set_ooblayout(mtd, &ark_nand_ooblayout_ops);
++
++	writel(BCH_CR_SECTOR_MODE | BCH_CR_SECTOR_LENGTH | BCH_CR_STRENGTH_7BIT |
++	       BCH_CR_BCH_ENABLE, nfc->regs + ARK_BCH_CR);
++
++	return 0;
++}
++
++static const struct nand_controller_ops ark_nand_controller_ops = {
++	.attach_chip = ark_nand_attach_chip,
++	.exec_op = ark_nfc_exec_op,
++};
++
++static int ark_nand_block_markbad(struct mtd_info *mtd, loff_t ofs)
++{
++	dev_err(mtd->dev.parent, "not marking the block at %#llx bad\n", ofs);
++	return -EROFS;
++}
++
++/* Returns the partition to unlock, or NULL */
++static const struct mtd_partition *ark_nand_find_unlock(struct ark_nfc *nfc)
++{
++	int i;
++
++	if (!unlock || !*unlock)
++		return NULL;
++
++	for (i = 0; i < ARRAY_SIZE(ark_nand_partitions); i++) {
++		const struct mtd_partition *part = &ark_nand_partitions[i];
++
++		if (strcmp(part->name, unlock))
++			continue;
++		if (i < ARK_NAND_NUM_PROTECTED ||
++		    part->offset < ARK_NAND_PROTECTED_END ||
++		    i == ARRAY_SIZE(ark_nand_partitions) - 1) {
++			dev_alert(nfc->dev, "%s can't be unlocked\n", part->name);
++			return NULL;
++		}
++		return part;
++	}
++
++	dev_alert(nfc->dev, "no partition named \"%s\", nothing is unlocked\n", unlock);
++	return NULL;
++}
++
++static int ark_nand_register(struct ark_nfc *nfc)
++{
++	/* no parsers: only the table above counts */
++	static const char * const no_parsers[] = { NULL };
++	const struct mtd_partition *unlocked = ark_nand_find_unlock(nfc);
++	struct mtd_partition parts[ARRAY_SIZE(ark_nand_partitions)];
++	struct mtd_info *mtd = nand_to_mtd(&nfc->chip);
++	int i, ret;
++
++	/* The partitions take this from the whole chip */
++	mtd->flags &= ~MTD_WRITEABLE;
++	mtd->_block_markbad = ark_nand_block_markbad;
++
++	memcpy(parts, ark_nand_partitions, sizeof(parts));
++	for (i = 0; i < ARRAY_SIZE(parts); i++) {
++		if (&ark_nand_partitions[i] != unlocked)
++			continue;
++		parts[i].add_flags = MTD_WRITEABLE;
++		nfc->unlock_start = unlocked->offset >> nfc->chip.page_shift;
++		nfc->unlock_end = (unlocked->offset + unlocked->size) >> nfc->chip.page_shift;
++	}
++
++	ret = mtd_device_parse_register(mtd, no_parsers, NULL, parts, ARRAY_SIZE(parts));
++	if (ret)
++		return ret;
++
++	if (unlocked) {
++		dev_alert(nfc->dev, "*** THE INTERNAL FLASH IS UNLOCKED FOR WRITING ***\n");
++		dev_alert(nfc->dev, "*** partition \"%s\", %#llx to %#llx, can be changed ***\n",
++			  unlocked->name, unlocked->offset,
++			  unlocked->offset + unlocked->size - 1);
++	} else {
++		dev_info(nfc->dev, "the internal flash is read-only\n");
++	}
++
++	return 0;
++}
++
++static int ark_nfc_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ark_nfc *nfc;
++	struct mtd_info *mtd;
++	int ret;
++
++	nfc = devm_kzalloc(dev, sizeof(*nfc), GFP_KERNEL);
++	if (!nfc)
++		return -ENOMEM;
++
++	nfc->dev = dev;
++	nand_controller_init(&nfc->controller);
++	nfc->controller.ops = &ark_nand_controller_ops;
++
++	nfc->regs = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(nfc->regs))
++		return PTR_ERR(nfc->regs);
++
++	/* The rest of this register (timing) is as U-Boot left it */
++	writel(readl(nfc->regs + ARK_NAND_CR) & ~NAND_CR_CS_MASK, nfc->regs + ARK_NAND_CR);
++
++	nfc->chip.controller = &nfc->controller;
++	nand_set_flash_node(&nfc->chip, dev->of_node);
++
++	mtd = nand_to_mtd(&nfc->chip);
++	mtd->name = "ark-nand";
++	mtd->dev.parent = dev;
++
++	platform_set_drvdata(pdev, nfc);
++
++	ret = nand_scan(&nfc->chip, 1);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to identify the flash chip\n");
++
++	ret = ark_nand_register(nfc);
++	if (ret) {
++		nand_cleanup(&nfc->chip);
++		return dev_err_probe(dev, ret, "failed to register the partitions\n");
++	}
++
++	return 0;
++}
++
++static void ark_nfc_remove(struct platform_device *pdev)
++{
++	struct ark_nfc *nfc = platform_get_drvdata(pdev);
++
++	WARN_ON(mtd_device_unregister(nand_to_mtd(&nfc->chip)));
++	nand_cleanup(&nfc->chip);
++}
++
++static const struct of_device_id ark_nfc_ids[] = {
++	{ .compatible = "arkmicro,ark-nand" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, ark_nfc_ids);
++
++static struct platform_driver ark_nfc_driver = {
++	.driver = {
++		.name = "ark_nand",
++		.of_match_table = ark_nfc_ids,
++	},
++	.probe = ark_nfc_probe,
++	.remove = ark_nfc_remove,
++};
++module_platform_driver(ark_nfc_driver);
++
++MODULE_AUTHOR("Sim");
++MODULE_DESCRIPTION("Arkmicro NAND Flash Controller driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/pwm/Kconfig b/drivers/pwm/Kconfig
+index c2fd3f4b6..db711ec1a 100644
+--- a/drivers/pwm/Kconfig
++++ b/drivers/pwm/Kconfig
+@@ -75,6 +75,14 @@ config PWM_APPLE
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called pwm-apple.
+ 
++config PWM_ARK
++	tristate "Arkmicro ARK1668 PWM support"
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	help
++	  Generic PWM framework driver for the four PWM outputs of the
++	  Arkmicro ARK1668. One of them dims the screen's backlight.
++
+ config PWM_ARGON_FAN_HAT
+ 	tristate "Argon40 Fan HAT support"
+ 	depends on I2C && OF
+diff --git a/drivers/pwm/Makefile b/drivers/pwm/Makefile
+index dfa8b4966..16ac6c620 100644
+--- a/drivers/pwm/Makefile
++++ b/drivers/pwm/Makefile
+@@ -3,6 +3,7 @@ obj-$(CONFIG_PWM)		+= core.o
+ obj-$(CONFIG_PWM_AB8500)	+= pwm-ab8500.o
+ obj-$(CONFIG_PWM_ADP5585)	+= pwm-adp5585.o
+ obj-$(CONFIG_PWM_APPLE)		+= pwm-apple.o
++obj-$(CONFIG_PWM_ARK)		+= pwm-ark.o
+ obj-$(CONFIG_PWM_ARGON_FAN_HAT)	+= pwm-argon-fan-hat.o
+ obj-$(CONFIG_PWM_ATMEL)		+= pwm-atmel.o
+ obj-$(CONFIG_PWM_ATMEL_HLCDC_PWM)	+= pwm-atmel-hlcdc.o
+diff --git a/drivers/pwm/pwm-ark.c b/drivers/pwm/pwm-ark.c
+new file mode 100644
+index 000000000..8799089fb
+--- /dev/null
++++ b/drivers/pwm/pwm-ark.c
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Arkmicro ARK1668 PWM driver
++ *
++ * Limitations:
++ * - Normal polarity only.
++ * - A new setting is applied with the output stopped, so the period that is
++ *   running is cut short.
++ */
++
++#include <linux/clk.h>
++#include <linux/err.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/math64.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pwm.h>
++
++#define NUM_PWM		4
++
++/* PWM registers, one set of 0x10 bytes per output */
++#define PWM_EN			0x00
++#define PWM_DUTY		0x04
++#define PWM_CNTR		0x08
++
++#define PWM_DEFAULT_PERIOD	50000u
++
++struct ark_pwm_chip {
++	void __iomem *mmio_base;
++	u32 clk_rate;
++};
++
++static inline struct ark_pwm_chip *to_ark_pwm_chip(struct pwm_chip *chip)
++{
++	return pwmchip_get_drvdata(chip);
++}
++
++static inline u32 ark_pwm_readl(struct ark_pwm_chip *pc, unsigned int num,
++				unsigned long offset)
++{
++	return readl_relaxed(pc->mmio_base + (num << 4) + offset);
++}
++
++static inline void ark_pwm_writel(struct ark_pwm_chip *pc, unsigned int num,
++				  unsigned long offset, u32 val)
++{
++	writel_relaxed(val, pc->mmio_base + (num << 4) + offset);
++}
++
++static void ark_pwm_set_enable(struct ark_pwm_chip *pc, unsigned int num, bool on)
++{
++	u32 val = ark_pwm_readl(pc, num, PWM_EN);
++
++	if (on)
++		val |= 1;
++	else
++		val &= ~1;
++	ark_pwm_writel(pc, num, PWM_EN, val);
++}
++
++static u64 ark_pwm_ns_to_ticks(struct ark_pwm_chip *pc, u64 ns)
++{
++	return div_u64(ns * (pc->clk_rate / 1000000), 1000);
++}
++
++static u64 ark_pwm_ticks_to_ns(struct ark_pwm_chip *pc, u32 ticks)
++{
++	return DIV_ROUND_UP_ULL((u64)ticks * 1000, pc->clk_rate / 1000000);
++}
++
++static int ark_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
++			 const struct pwm_state *state)
++{
++	struct ark_pwm_chip *pc = to_ark_pwm_chip(chip);
++	u64 duty_ns, period_ns;
++
++	if (state->polarity != PWM_POLARITY_NORMAL)
++		return -EINVAL;
++
++	if (!state->enabled) {
++		ark_pwm_set_enable(pc, pwm->hwpwm, false);
++		return 0;
++	}
++
++	/* one second is far longer than any use, and keeps the maths in range */
++	period_ns = min_t(u64, state->period, NSEC_PER_SEC);
++	duty_ns = min_t(u64, state->duty_cycle, period_ns);
++
++	/* the shortest pulse is one clock tick, 42 ns at 24 MHz */
++	if (duty_ns && duty_ns < NSEC_PER_SEC / pc->clk_rate)
++		return -EINVAL;
++
++	ark_pwm_set_enable(pc, pwm->hwpwm, false);
++	ark_pwm_writel(pc, pwm->hwpwm, PWM_DUTY, ark_pwm_ns_to_ticks(pc, duty_ns));
++	ark_pwm_writel(pc, pwm->hwpwm, PWM_CNTR, ark_pwm_ns_to_ticks(pc, period_ns));
++	ark_pwm_set_enable(pc, pwm->hwpwm, true);
++
++	return 0;
++}
++
++static int ark_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
++			     struct pwm_state *state)
++{
++	struct ark_pwm_chip *pc = to_ark_pwm_chip(chip);
++
++	state->enabled = ark_pwm_readl(pc, pwm->hwpwm, PWM_EN) & 1;
++	state->duty_cycle = ark_pwm_ticks_to_ns(pc, ark_pwm_readl(pc, pwm->hwpwm, PWM_DUTY));
++	state->period = ark_pwm_ticks_to_ns(pc, ark_pwm_readl(pc, pwm->hwpwm, PWM_CNTR));
++	state->polarity = PWM_POLARITY_NORMAL;
++
++	return 0;
++}
++
++static const struct pwm_ops ark_pwm_ops = {
++	.apply = ark_pwm_apply,
++	.get_state = ark_pwm_get_state,
++};
++
++static int ark_pwm_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct ark_pwm_chip *pc;
++	struct pwm_chip *chip;
++	struct clk *clk;
++	int ret, i;
++
++	chip = devm_pwmchip_alloc(dev, NUM_PWM, sizeof(*pc));
++	if (IS_ERR(chip))
++		return PTR_ERR(chip);
++	pc = to_ark_pwm_chip(chip);
++
++	pc->mmio_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(pc->mmio_base))
++		return PTR_ERR(pc->mmio_base);
++
++	clk = devm_clk_get_enabled(dev, NULL);
++	if (IS_ERR(clk))
++		return dev_err_probe(dev, PTR_ERR(clk), "failed to get the clock\n");
++
++	pc->clk_rate = clk_get_rate(clk);
++	if (pc->clk_rate < 1000000)
++		return dev_err_probe(dev, -EINVAL, "bad clock rate %u\n", pc->clk_rate);
++
++	/* set default period */
++	for (i = 0; i < NUM_PWM; i++)
++		ark_pwm_writel(pc, i, PWM_CNTR,
++			       ark_pwm_ns_to_ticks(pc, PWM_DEFAULT_PERIOD));
++
++	chip->ops = &ark_pwm_ops;
++
++	ret = devm_pwmchip_add(dev, chip);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "pwmchip_add() failed\n");
++
++	return 0;
++}
++
++static const struct of_device_id ark_pwm_of_match[] = {
++	{ .compatible = "arkmicro,ark-pwm" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ark_pwm_of_match);
++
++static struct platform_driver ark_pwm_driver = {
++	.driver = {
++		.name = "ark-pwm",
++		.of_match_table = ark_pwm_of_match,
++	},
++	.probe = ark_pwm_probe,
++};
++
++/* early, so that the screen finds its backlight */
++static int __init ark_pwm_init(void)
++{
++	return platform_driver_register(&ark_pwm_driver);
++}
++subsys_initcall(ark_pwm_init);
++
++static void __exit ark_pwm_exit(void)
++{
++	platform_driver_unregister(&ark_pwm_driver);
++}
++module_exit(ark_pwm_exit);
++
++MODULE_AUTHOR("Sim");
++MODULE_DESCRIPTION("Arkmicro pwm driver");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index ab2cfa776..450c403d6 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -2149,6 +2149,14 @@ config RTC_DRV_S32G
+ 	  This RTC module can be used as a wakeup source.
+ 	  Please note that it is not battery-powered.
+ 
++config RTC_DRV_ARK
++	tristate "Arkmicro ARK1668 RTC"
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	help
++	  If you say Y here you will get support for the real-time clock in
++	  the Arkmicro ARK1668.
++
+ comment "HID Sensor RTC drivers"
+ 
+ config RTC_DRV_HID_SENSOR_TIME
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index 8221bda6e..640c49dc7 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -28,6 +28,7 @@ obj-$(CONFIG_RTC_DRV_ABEOZ9)	+= rtc-ab-eoz9.o
+ obj-$(CONFIG_RTC_DRV_ABX80X)	+= rtc-abx80x.o
+ obj-$(CONFIG_RTC_DRV_AC100)	+= rtc-ac100.o
+ obj-$(CONFIG_RTC_DRV_AMLOGIC_A4)	+= rtc-amlogic-a4.o
++obj-$(CONFIG_RTC_DRV_ARK)	+= rtc-ark.o
+ obj-$(CONFIG_RTC_DRV_ARMADA38X)	+= rtc-armada38x.o
+ obj-$(CONFIG_RTC_DRV_AS3722)	+= rtc-as3722.o
+ obj-$(CONFIG_RTC_DRV_ASM9260)	+= rtc-asm9260.o
+diff --git a/drivers/rtc/rtc-ark.c b/drivers/rtc/rtc-ark.c
+new file mode 100644
+index 000000000..919fb2d5c
+--- /dev/null
++++ b/drivers/rtc/rtc-ark.c
+@@ -0,0 +1,433 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Arkmicro ARK1668 real-time clock
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/io.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/rtc.h>
++#include <linux/spinlock.h>
++
++/* RTC registers */
++#define RTC_CTL			0x00 /*control register*/
++#define RTC_ANAWEN		0x04 /*analog block write enable register*/
++#define RTC_ANACTL		0x08 /*analog block control register*/
++#define RTC_IM			0x0c /*interrupt mode register*/
++#define RTC_STA			0x10 /*rtc status register*/
++#define RTC_ALMDAT		0x14 /*alarm data register*/
++#define RTC_DONT		0x18 /*delay on timer register*/
++#define RTC_RAM			0x1c /*ram bit register*/
++#define RTC_CNTL		0x20 /*rtc counter register*/
++#define RTC_CNTH		0x24 /*rtc sec counter register*/
++
++/* RTC_CTL register fields */
++#define CTL_ALM_DATA_WEN		(1<<3)
++#define CTL_PERIOD_INT_EN		(1<<2)
++#define CTL_ALARM_INT_EN		(1<<1)
++#define CTL_RESET				(1<<0)
++
++/* RTC_ANAWEN register fields */
++#define ANA_CNT_WEN						(1<<7)
++#define ANA_RAM_WEN						(1<<6)
++#define ANA_DELAY_TIMER_WEN				(1<<5)
++#define ANA_CLR_PWR_DET_WEN				(1<<4)
++#define ANA_DELAY_POWER_ON_WEN			(1<<3)
++#define ANA_FORCE_POWER_OFF_WEN			(1<<2)
++#define ANA_FORCE_POWER_ON_WEN			(1<<1)
++#define ANA_RTC_WEN						(1<<0)
++
++/* RTC_ANACTL register fields */
++#define ANACTL_CLR_PWR					(1<<4)
++#define ANACTL_DELAY_POWER_ON			(1<<3)
++#define ANACTL_FORCE_POWER_OFF			(1<<2)
++#define ANACTL_FORCE_POWER_ON			(1<<1)
++#define ANACTL_COUNTER_EN				(1<<0)
++
++/* STATUS_REG */
++#define STA_PWR_DET			(1<<6)
++#define STA_DELAY_ON		(1<<5)
++#define STA_FORCE_OFF		(1<<4)
++#define STA_FORCE_ON		(1<<3)
++#define STA_RCT_BUSY		(1<<2)
++#define STA_PERIOD_INT		(1<<1)
++#define STA_ALARM_INT		(1<<0)
++
++struct ark_rtc_config {
++	struct rtc_device *rtc;
++	struct clk *clk;
++	spinlock_t lock;
++	void __iomem *ioaddr;
++	int irq;
++	unsigned int irq_wake;
++};
++
++static inline void ark_rtc_clear_interrupt(struct ark_rtc_config *config)
++{
++	unsigned int val;
++	unsigned long flags;
++
++	spin_lock_irqsave(&config->lock, flags);
++	val = readl(config->ioaddr + RTC_STA);
++	val &= ~CTL_ALARM_INT_EN;
++	writel(val, config->ioaddr + RTC_STA);
++	spin_unlock_irqrestore(&config->lock, flags);
++}
++
++static inline void ark_rtc_enable_interrupt(struct ark_rtc_config *config)
++{
++	unsigned int val;
++
++	val = readl(config->ioaddr + RTC_CTL);
++	if (!(val & CTL_ALARM_INT_EN)) {
++		ark_rtc_clear_interrupt(config);
++		val |= CTL_ALARM_INT_EN;
++		writel(val, config->ioaddr + RTC_CTL);
++	}
++}
++
++static inline void ark_rtc_disable_interrupt(struct ark_rtc_config *config)
++{
++	unsigned int val;
++
++	val = readl(config->ioaddr + RTC_CTL);
++	if (val & CTL_ALARM_INT_EN) {
++		val &= ~CTL_ALARM_INT_EN;
++		writel(val, config->ioaddr + RTC_CTL);
++	}
++}
++
++static void rtc_wait_not_busy(struct ark_rtc_config *config)
++{
++	int status, count = 0;
++	unsigned long flags;
++
++	/* Assuming BUSY may stay active for 80 msec) */
++	for (count = 0; count < 80; count++) {
++		spin_lock_irqsave(&config->lock, flags);
++		status = readl(config->ioaddr + RTC_STA);
++		spin_unlock_irqrestore(&config->lock, flags);
++		if ((status & STA_RCT_BUSY) == 0)
++			break;
++		/* check status busy, after each msec */
++		msleep(1);
++	}
++}
++
++static irqreturn_t ark_rtc_irq(int irq, void *dev_id)
++{
++	struct ark_rtc_config *config = dev_id;
++	unsigned long flags, events = 0;
++	unsigned int irq_data;
++
++	spin_lock_irqsave(&config->lock, flags);
++	irq_data = readl(config->ioaddr + RTC_STA);
++	spin_unlock_irqrestore(&config->lock, flags);
++
++	if ((irq_data & CTL_ALARM_INT_EN)) {
++		ark_rtc_clear_interrupt(config);
++		events = RTC_IRQF | RTC_AF;
++		rtc_update_irq(config->rtc, 1, events);
++		return IRQ_HANDLED;
++	}
++
++	return IRQ_NONE;
++}
++
++static void ark_rtc_update_time(struct device *dev, unsigned int time)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	unsigned int val;
++	int timeout = 100000;
++
++	val = readl(config->ioaddr + RTC_ANAWEN);
++	writel(val | ANA_RTC_WEN, config->ioaddr + RTC_ANAWEN);
++	val = readl(config->ioaddr + RTC_ANACTL);
++	writel(val | ANACTL_COUNTER_EN, config->ioaddr + RTC_ANACTL);
++
++	rtc_wait_not_busy(config);
++
++	val = readl(config->ioaddr + RTC_ANAWEN);
++	writel(val | ANA_CNT_WEN, config->ioaddr + RTC_ANAWEN);
++	writel(time, config->ioaddr + RTC_CNTH);
++
++	rtc_wait_not_busy(config);
++	while (readl(config->ioaddr + RTC_CNTH) != time) {
++		if (timeout-- == 0)
++			break;
++		cpu_relax();
++	}
++}
++
++static void ark_rtc_update_alarm_time(struct device *dev, unsigned int time)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	unsigned int val;
++	int timeout = 100000;
++
++	val = readl(config->ioaddr + RTC_CTL);
++	writel(val | CTL_ALM_DATA_WEN, config->ioaddr + RTC_CTL);
++
++	writel(time, config->ioaddr + RTC_ALMDAT);
++
++	rtc_wait_not_busy(config);
++	while (readl(config->ioaddr + RTC_ALMDAT) != time) {
++		if (timeout-- == 0)
++			break;
++		cpu_relax();
++	}
++}
++
++/*
++ * ark_rtc_read_time - set the time
++ * @dev: rtc device in use
++ * @tm: holds date and time
++ *
++ * This function read time and date. On success it will return 0
++ * otherwise -ve error is returned.
++ */
++static int ark_rtc_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	unsigned int time;
++
++	/* we don't report wday/yday/isdst ... */
++	rtc_wait_not_busy(config);
++
++	time = readl(config->ioaddr + RTC_CNTH);
++
++	rtc_time64_to_tm(time, tm);
++
++	return 0;
++}
++
++/*
++ * ark_rtc_set_time - set the time
++ * @dev: rtc device in use
++ * @tm: holds date and time
++ *
++ * This function set time and date. On success it will return 0
++ * otherwise -ve error is returned.
++ */
++static int ark_rtc_set_time(struct device *dev, struct rtc_time *tm)
++{
++	ark_rtc_update_time(dev, rtc_tm_to_time64(tm));
++
++	return 0;
++}
++
++/*
++ * ark_rtc_read_alarm - read the alarm time
++ * @dev: rtc device in use
++ * @alm: holds alarm date and time
++ *
++ * This function read alarm time and date. On success it will return 0
++ * otherwise -ve error is returned.
++ */
++static int ark_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	unsigned int time;
++
++	rtc_wait_not_busy(config);
++
++	time = readl(config->ioaddr + RTC_ALMDAT);
++
++	rtc_time64_to_tm(time, &alm->time);
++
++	alm->enabled = readl(config->ioaddr + RTC_CTL) & CTL_ALARM_INT_EN;
++
++	return 0;
++}
++
++/*
++ * ark_rtc_set_alarm - set the alarm time
++ * @dev: rtc device in use
++ * @alm: holds alarm date and time
++ *
++ * This function set alarm time and date. On success it will return 0
++ * otherwise -ve error is returned.
++ */
++static int ark_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++
++	ark_rtc_update_alarm_time(dev, rtc_tm_to_time64(&alm->time));
++
++	if (alm->enabled)
++		ark_rtc_enable_interrupt(config);
++	else
++		ark_rtc_disable_interrupt(config);
++
++	return 0;
++}
++
++static int ark_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	int ret = 0;
++
++	ark_rtc_clear_interrupt(config);
++
++	switch (enabled) {
++	case 0:
++		/* alarm off */
++		ark_rtc_disable_interrupt(config);
++		break;
++	case 1:
++		/* alarm on */
++		ark_rtc_enable_interrupt(config);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	return ret;
++}
++
++static const struct rtc_class_ops ark_rtc_ops = {
++	.read_time = ark_rtc_read_time,
++	.set_time = ark_rtc_set_time,
++	.read_alarm = ark_rtc_read_alarm,
++	.set_alarm = ark_rtc_set_alarm,
++	.alarm_irq_enable = ark_alarm_irq_enable,
++};
++
++static int ark_rtc_probe(struct platform_device *pdev)
++{
++	struct ark_rtc_config *config;
++	int status;
++
++	config = devm_kzalloc(&pdev->dev, sizeof(*config), GFP_KERNEL);
++	if (!config)
++		return -ENOMEM;
++
++	spin_lock_init(&config->lock);
++	platform_set_drvdata(pdev, config);
++
++	config->irq = platform_get_irq(pdev, 0);
++	if (config->irq < 0)
++		return config->irq;
++
++	config->ioaddr = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(config->ioaddr))
++		return PTR_ERR(config->ioaddr);
++
++	config->clk = devm_clk_get(&pdev->dev, NULL);
++	if (IS_ERR(config->clk))
++		return PTR_ERR(config->clk);
++
++	config->rtc = devm_rtc_allocate_device(&pdev->dev);
++	if (IS_ERR(config->rtc))
++		return PTR_ERR(config->rtc);
++
++	config->rtc->ops = &ark_rtc_ops;
++	config->rtc->range_max = U32_MAX;
++	clear_bit(RTC_FEATURE_UPDATE_INTERRUPT, config->rtc->features);
++
++	status = clk_prepare_enable(config->clk);
++	if (status < 0)
++		return status;
++
++	/* The alarm can already be pending, so only now that all is set up */
++	status = devm_request_irq(&pdev->dev, config->irq, ark_rtc_irq, 0,
++				  pdev->name, config);
++	if (status) {
++		dev_err(&pdev->dev, "Alarm interrupt IRQ%d already claimed\n",
++			config->irq);
++		goto err_disable_clock;
++	}
++
++	if (!device_can_wakeup(&pdev->dev))
++		device_init_wakeup(&pdev->dev, true);
++
++	status = devm_rtc_register_device(config->rtc);
++	if (status)
++		goto err_disable_clock;
++
++	return 0;
++
++err_disable_clock:
++	clk_disable_unprepare(config->clk);
++
++	return status;
++}
++
++static void ark_rtc_remove(struct platform_device *pdev)
++{
++	struct ark_rtc_config *config = platform_get_drvdata(pdev);
++
++	ark_rtc_disable_interrupt(config);
++	clk_disable_unprepare(config->clk);
++	device_init_wakeup(&pdev->dev, false);
++}
++
++static int ark_rtc_suspend(struct device *dev)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++	if (device_may_wakeup(dev)) {
++		if (!enable_irq_wake(config->irq))
++			config->irq_wake = 1;
++	} else {
++		ark_rtc_disable_interrupt(config);
++		clk_disable(config->clk);
++	}
++
++	return 0;
++}
++
++static int ark_rtc_resume(struct device *dev)
++{
++	struct ark_rtc_config *config = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev)) {
++		if (config->irq_wake) {
++			disable_irq_wake(config->irq);
++			config->irq_wake = 0;
++		}
++	} else {
++		clk_enable(config->clk);
++		ark_rtc_enable_interrupt(config);
++	}
++
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(ark_rtc_pm_ops, ark_rtc_suspend, ark_rtc_resume);
++
++static void ark_rtc_shutdown(struct platform_device *pdev)
++{
++	struct ark_rtc_config *config = platform_get_drvdata(pdev);
++
++	ark_rtc_disable_interrupt(config);
++	clk_disable(config->clk);
++}
++
++static const struct of_device_id ark_rtc_id_table[] = {
++	{ .compatible = "arkmicro,ark-rtc" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, ark_rtc_id_table);
++
++static struct platform_driver ark_rtc_driver = {
++	.probe = ark_rtc_probe,
++	.remove = ark_rtc_remove,
++	.shutdown = ark_rtc_shutdown,
++	.driver = {
++		.name = "rtc-ark",
++		.pm = pm_sleep_ptr(&ark_rtc_pm_ops),
++		.of_match_table = ark_rtc_id_table,
++	},
++};
++
++module_platform_driver(ark_rtc_driver);
++
++MODULE_ALIAS("platform:rtc-ark");
++MODULE_AUTHOR("Sim");
++MODULE_DESCRIPTION("Arkmicro Realtime Clock Driver (RTC)");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/watchdog/Kconfig b/drivers/watchdog/Kconfig
+index 05008d937..27261728b 100644
+--- a/drivers/watchdog/Kconfig
++++ b/drivers/watchdog/Kconfig
+@@ -342,6 +342,15 @@ config WM8350_WATCHDOG
+ 	  Support for the watchdog in the WM8350 AudioPlus PMIC.  When
+ 	  the watchdog triggers the system will be reset.
+ 
++config ARK_WATCHDOG
++	tristate "Arkmicro ARK1668 watchdog"
++	depends on ARCH_ARKMICRO || COMPILE_TEST
++	depends on HAS_IOMEM && COMMON_CLK
++	select WATCHDOG_CORE
++	help
++	  Watchdog timer of the Arkmicro ARK1668. It is started as soon as the
++	  driver loads and resets the system if user space doesn't feed it.
++
+ config XILINX_WATCHDOG
+ 	tristate "Xilinx Watchdog timer"
+ 	depends on HAS_IOMEM
+diff --git a/drivers/watchdog/Makefile b/drivers/watchdog/Makefile
+index b680e4d3c..c0cafd279 100644
+--- a/drivers/watchdog/Makefile
++++ b/drivers/watchdog/Makefile
+@@ -79,6 +79,7 @@ obj-$(CONFIG_QCOM_WDT) += qcom-wdt.o
+ obj-$(CONFIG_BCM_KONA_WDT) += bcm_kona_wdt.o
+ obj-$(CONFIG_TEGRA_WATCHDOG) += tegra_wdt.o
+ obj-$(CONFIG_MESON_GXBB_WATCHDOG) += meson_gxbb_wdt.o
++obj-$(CONFIG_ARK_WATCHDOG) += ark_wdt.o
+ obj-$(CONFIG_MESON_WATCHDOG) += meson_wdt.o
+ obj-$(CONFIG_MEDIATEK_WATCHDOG) += mtk_wdt.o
+ obj-$(CONFIG_DIGICOLOR_WATCHDOG) += digicolor_wdt.o
+diff --git a/drivers/watchdog/ark_wdt.c b/drivers/watchdog/ark_wdt.c
+new file mode 100644
+index 000000000..285390ddc
+--- /dev/null
++++ b/drivers/watchdog/ark_wdt.c
+@@ -0,0 +1,351 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Arkmicro ARK1668 watchdog driver
++ */
++
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/clk.h>
++#include <linux/io.h>
++#include <linux/kernel.h>
++#include <linux/log2.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/math64.h>
++#include <linux/platform_device.h>
++#include <linux/watchdog.h>
++
++#define ARK_WTCON		0x00
++#define ARK_WTPSR		0x04
++#define ARK_WTCNT		0x08
++#define ARK_WTCLRINT	0x10
++#define ARK_WTRCR		0x14
++
++#define ARK_WTCNT_MAXCNT	0xffff
++
++#define ARK_WTCON_ENABLE	(1 << 0)
++#define ARK_WTCON_RSTEN		(1 << 1)
++#define ARK_WTCON_INTEN		(1 << 2)
++
++#define ARK_WTCON_DIV16		(0 << 4)
++#define ARK_WTCON_DIV32		(1 << 4)
++#define ARK_WTCON_DIV64		(2 << 4)
++#define ARK_WTCON_DIV128	(3 << 4)
++#define ARK_WTCON_DIVMASK	(0x3 << 4)
++
++/* WTPSR takes powers of two only, see ark_wdt_set_timeout() */
++#define ARK_WTPSR_MAX		0x8000
++
++#define ARK_WATCHDOG_DEFAULT_TIME	(15)
++
++struct ark_wdt {
++	struct device		*dev;
++	void __iomem		*reg_base;
++	struct clk		*clock;
++	struct watchdog_device	wdd;
++	unsigned int		count;
++	spinlock_t		lock;
++};
++
++static int wdt_timeout = ARK_WATCHDOG_DEFAULT_TIME;
++static bool nowayout = WATCHDOG_NOWAYOUT;
++/*
++ * 2026-07-31: was 1 (soft/interrupt mode). With soft_noboot=1,
++ * ark_wdt_irq() unconditionally re-arms the counter and clears the
++ * interrupt on every single expiry, with no escalation logic at all --
++ * meaning an unfed watchdog can NEVER actually reset the board, making
++ * the whole subsystem a permanent no-op regardless of whether userspace
++ * ever feeds it. 0 enables ARK_WTCON_RSTEN instead of ARK_WTCON_INTEN,
++ * so an unfed countdown reaching zero resets the SoC directly in
++ * hardware -- required for a real userspace feed daemon to mean
++ * anything.
++ */
++static int soft_noboot;
++
++module_param(wdt_timeout, int, 0);
++MODULE_PARM_DESC(wdt_timeout,
++	"Watchdog timeout in seconds. (default = "
++	__MODULE_STRING(ARK_WATCHDOG_DEFAULT_TIME) ")");
++
++module_param(nowayout, bool, 0);
++MODULE_PARM_DESC(nowayout,
++	"Watchdog cannot be stopped once started (default="
++	__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
++
++module_param(soft_noboot, int, 0);
++MODULE_PARM_DESC(soft_noboot, "Watchdog action, set to 1 to ignore reboots, 0 to reboot (default 0)");
++
++static int ark_wdt_keepalive(struct watchdog_device *wdd)
++{
++	struct ark_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	writel(wdt->count, wdt->reg_base + ARK_WTCNT);
++
++	return 0;
++}
++
++static void __ark_wdt_stop(struct ark_wdt *wdt)
++{
++	unsigned long wtcon;
++
++	wtcon = readl(wdt->reg_base + ARK_WTCON);
++	wtcon &= ~(ARK_WTCON_ENABLE | ARK_WTCON_RSTEN);
++	writel(wtcon, wdt->reg_base + ARK_WTCON);
++}
++
++static int ark_wdt_stop(struct watchdog_device *wdd)
++{
++	struct ark_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	spin_lock(&wdt->lock);
++	__ark_wdt_stop(wdt);
++	spin_unlock(&wdt->lock);
++
++	return 0;
++}
++
++static int ark_wdt_start(struct watchdog_device *wdd)
++{
++	unsigned long wtcon;
++	struct ark_wdt *wdt = watchdog_get_drvdata(wdd);
++
++	spin_lock(&wdt->lock);
++
++	__ark_wdt_stop(wdt);
++
++	wtcon = readl(wdt->reg_base + ARK_WTCON);
++	wtcon &= ~ARK_WTCON_DIVMASK;
++	wtcon |= ARK_WTCON_ENABLE | ARK_WTCON_DIV128;
++	if (soft_noboot) {
++		wtcon |= ARK_WTCON_INTEN;
++		wtcon &= ~ARK_WTCON_RSTEN;
++	} else {
++		wtcon &= ~ARK_WTCON_INTEN;
++		wtcon |= ARK_WTCON_RSTEN;
++	}
++
++	dev_dbg(wdt->dev, "Starting watchdog: count=0x%08x, wtcon=%08lx\n",
++		wdt->count, wtcon);
++
++	writel(wdt->count, wdt->reg_base + ARK_WTCNT);
++	writel(wtcon, wdt->reg_base + ARK_WTCON);
++	spin_unlock(&wdt->lock);
++
++	return 0;
++}
++
++static int ark_wdt_set_timeout(struct ark_wdt *wdt, unsigned int timeout_ms)
++{
++	unsigned long freq = clk_get_rate(wdt->clock);
++	unsigned int count;
++	unsigned int divisor = 1;
++
++	freq = DIV_ROUND_UP(freq, 128);
++	count = timeout_ms * DIV_ROUND_UP(freq, 1000);
++
++	/* 2026-07-31: ARK_WTPSR (the prescaler register) REQUIRES a
++	 * power-of-two value -- confirmed empirically on real hardware via
++	 * the U-Boot side of this same watchdog block (identical register
++	 * layout, see u-boot/arch/arm/mach-arkmicro/armv7/reset.c's
++	 * ark_wdt_arm()): prescaler=2 and prescaler=256 both correctly
++	 * fired a reset at the expected time; prescaler=290 (a plain
++	 * DIV_ROUND_UP() result, multiple bits set) never fired at all.
++	 * Very likely a one-hot/shift-selector field internally, not a
++	 * literal linear divisor. Round up to the next power of two
++	 * instead of using the raw DIV_ROUND_UP() result -- this board's
++	 * 15s default timeout (ARK_WATCHDOG_DEFAULT_TIME) needs this same
++	 * prescaler path and would have silently never fired either.
++	 */
++	if (count > ARK_WTCNT_MAXCNT) {
++		divisor = roundup_pow_of_two(DIV_ROUND_UP(count, ARK_WTCNT_MAXCNT));
++		if (divisor > ARK_WTPSR_MAX) {
++			dev_err(wdt->dev, "timeout %u(ms) too big\n", timeout_ms);
++			return -EINVAL;
++		}
++	}
++
++	count = DIV_ROUND_UP(count, divisor);
++
++	dev_dbg(wdt->dev, "Heartbeat: timeout=%u(ms), divisor=%u, count=%u\n",
++		timeout_ms, divisor, count);
++
++	wdt->count = count;
++
++	/* update the pre-scaler */
++	writel(divisor, wdt->reg_base + ARK_WTPSR);
++
++	writel(count, wdt->reg_base + ARK_WTCNT);
++
++	return (count * divisor) / freq;
++}
++
++static int ark_wdt_set_heartbeat(struct watchdog_device *wdd,
++				    unsigned int timeout)
++{
++	struct ark_wdt *wdt = watchdog_get_drvdata(wdd);
++	int ret;
++
++	if (timeout < 1)
++		return -EINVAL;
++
++	ret = ark_wdt_set_timeout(wdt, timeout * 1000);
++	if (ret < 0)
++		return ret;
++
++	wdd->timeout = ret;
++	return 0;
++}
++
++static int ark_wdt_restart(struct watchdog_device *wdd, unsigned long action,
++			      void *data)
++{
++	struct ark_wdt *wdt = watchdog_get_drvdata(wdd);
++	void __iomem *wdt_base = wdt->reg_base;
++
++	/* disable watchdog, to be safe  */
++	writel(0, wdt_base + ARK_WTCON);
++
++	ark_wdt_set_timeout(wdt, 100);
++
++	/* set the watchdog to go and reset... */
++	writel(ARK_WTCON_ENABLE | ARK_WTCON_DIV128 |
++		ARK_WTCON_RSTEN, wdt_base + ARK_WTCON);
++
++	/* wait for reset to assert... */
++	mdelay(3000);
++
++	return 0;
++}
++
++static const struct watchdog_info ark_wdt_info = {
++	.options = WDIOF_SETTIMEOUT | WDIOF_MAGICCLOSE | WDIOF_KEEPALIVEPING,
++	.identity = "ark Watchdog",
++};
++
++static const struct watchdog_ops ark_wdt_ops = {
++	.owner = THIS_MODULE,
++	.start = ark_wdt_start,
++	.stop = ark_wdt_stop,
++	.ping = ark_wdt_keepalive,
++	.restart = ark_wdt_restart,
++	.set_timeout = ark_wdt_set_heartbeat,
++};
++
++/* interrupt handler code */
++static irqreturn_t ark_wdt_irq(int irqno, void *param)
++{
++	struct ark_wdt *wdt = param;
++
++	ark_wdt_keepalive(&wdt->wdd);
++	writel(0x1, wdt->reg_base + ARK_WTCLRINT);
++
++	return IRQ_HANDLED;
++}
++
++static int ark_wdt_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct watchdog_device *wdd;
++	struct ark_wdt *wdt;
++	unsigned long freq;
++	int ret;
++	int irq;
++
++	wdt = devm_kzalloc(&pdev->dev, sizeof(*wdt), GFP_KERNEL);
++	if (!wdt)
++		return -ENOMEM;
++
++	wdt->dev = dev;
++	spin_lock_init(&wdt->lock);
++
++	wdd = &wdt->wdd;
++	wdd->timeout = wdt_timeout;
++	wdd->info = &ark_wdt_info;
++	wdd->ops = &ark_wdt_ops;
++
++	watchdog_set_drvdata(wdd, wdt);
++	platform_set_drvdata(pdev, wdt);
++
++	wdt->reg_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(wdt->reg_base))
++		return PTR_ERR(wdt->reg_base);
++
++	wdt->clock = devm_clk_get(dev, NULL);
++	if (IS_ERR(wdt->clock)) {
++		dev_err(dev, "failed to find watchdog clock source\n");
++		return PTR_ERR(wdt->clock);
++	}
++
++	wdt->wdd.min_timeout = 1;
++	freq = clk_get_rate(wdt->clock);
++	if (!freq)
++		return dev_err_probe(dev, -EINVAL, "watchdog clock has no rate\n");
++	wdt->wdd.max_timeout = div_u64((u64)ARK_WTCNT_MAXCNT * ARK_WTPSR_MAX * 128, freq);
++	ret = watchdog_init_timeout(wdd, wdt_timeout, &pdev->dev);
++	if (ret) {
++		dev_err(&pdev->dev, "unable to set timeout value\n");
++		return ret;
++	}
++	ret = ark_wdt_set_heartbeat(&wdt->wdd, wdt_timeout);
++	if (ret)
++		dev_err(&pdev->dev, "failed to set timeout value\n");
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(dev, irq, ark_wdt_irq, 0, pdev->name, wdt);
++	if (ret != 0) {
++		dev_err(dev, "failed to install irq (%d)\n", ret);
++		return ret;
++	}
++
++	watchdog_set_nowayout(wdd, nowayout);
++	watchdog_set_restart_priority(&wdt->wdd, 128);
++
++	ret = watchdog_register_device(wdd);
++	if (ret) {
++		dev_err(&pdev->dev, "failed to register watchdog device\n");
++		return ret;
++	}
++
++	/*
++	 * U-Boot hands over a running watchdog, so keep it running with our own
++	 * timeout. The core isn't told (WDOG_HW_RUNNING), so nothing feeds it
++	 * until user space opens it: a boot that hangs before then is reset.
++	 */
++	ark_wdt_start(&wdt->wdd);
++
++	dev_info(&pdev->dev, "initialized (timeout = %d sec, nowayout = %d)\n",
++		 wdt_timeout, nowayout);
++
++	return 0;
++}
++
++static void ark_wdt_remove(struct platform_device *pdev)
++{
++	struct ark_wdt *wdt = platform_get_drvdata(pdev);
++
++	ark_wdt_stop(&wdt->wdd);
++
++	watchdog_unregister_device(&wdt->wdd);
++}
++
++static const struct of_device_id ark_wdt_of_match[] = {
++	{ .compatible = "arkmicro,ark-wdt", },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ark_wdt_of_match);
++
++static struct platform_driver ark_wdt_driver = {
++	.probe		= ark_wdt_probe,
++	.remove		= ark_wdt_remove,
++	.driver		= {
++		.name	= "ark_wdt",
++		.of_match_table = ark_wdt_of_match,
++	}
++};
++module_platform_driver(ark_wdt_driver);
++
++MODULE_AUTHOR("Sim");
++MODULE_DESCRIPTION("Arkmicro Watchdog Timer driver");
++MODULE_LICENSE("GPL v2");

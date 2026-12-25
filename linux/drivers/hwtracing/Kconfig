@@ -1,5 +1,0 @@
-menu "HW tracing support"
-
-source "drivers/hwtracing/intel_th/Kconfig"
-
-endmenu

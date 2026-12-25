@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Antigravity AI <antigravity@gemini.google.com>
+Date: Fri, 25 Dec 2026 20:02:35 +1100
+Subject: [PATCH] wifi: rtw88: keep the RTL8811CU answering on USB
+
+From OpenP2000 (https://github.com/gozmanyoni/OpenP2000), patches 0019 and
+0020, the second adapted.
+---
+ drivers/net/wireless/realtek/rtw88/mac80211.c |  3 +-
+ drivers/net/wireless/realtek/rtw88/main.c     |  3 +-
+ drivers/net/wireless/realtek/rtw88/ps.c       | 27 +++++++++++
+ drivers/net/wireless/realtek/rtw88/ps.h       |  1 +
+ drivers/net/wireless/realtek/rtw88/usb.c      | 45 +++++++++++++++----
+ drivers/net/wireless/realtek/rtw88/usb.h      |  2 +
+ 6 files changed, 71 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/net/wireless/realtek/rtw88/mac80211.c b/drivers/net/wireless/realtek/rtw88/mac80211.c
+index a832720f4..71656c8db 100644
+--- a/drivers/net/wireless/realtek/rtw88/mac80211.c
++++ b/drivers/net/wireless/realtek/rtw88/mac80211.c
+@@ -97,7 +97,8 @@ static int rtw_ops_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
+ 
+ 	if ((changed & IEEE80211_CONF_CHANGE_IDLE) &&
+ 	    (hw->conf.flags & IEEE80211_CONF_IDLE) &&
+-	    !test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
++	    !test_bit(RTW_FLAG_SCANNING, rtwdev->flags) &&
++	    rtw_ips_allowed(rtwdev))
+ 		rtw_enter_ips(rtwdev);
+ 
+ out:
+diff --git a/drivers/net/wireless/realtek/rtw88/main.c b/drivers/net/wireless/realtek/rtw88/main.c
+index dde2ea6a0..4d348cda3 100644
+--- a/drivers/net/wireless/realtek/rtw88/main.c
++++ b/drivers/net/wireless/realtek/rtw88/main.c
+@@ -326,7 +326,8 @@ static void rtw_ips_work(struct work_struct *work)
+ 	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev, ips_work);
+ 
+ 	mutex_lock(&rtwdev->mutex);
+-	if (rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE)
++	if ((rtwdev->hw->conf.flags & IEEE80211_CONF_IDLE) &&
++	    rtw_ips_allowed(rtwdev))
+ 		rtw_enter_ips(rtwdev);
+ 	mutex_unlock(&rtwdev->mutex);
+ }
+diff --git a/drivers/net/wireless/realtek/rtw88/ps.c b/drivers/net/wireless/realtek/rtw88/ps.c
+index add5a20b8..e008ecc6b 100644
+--- a/drivers/net/wireless/realtek/rtw88/ps.c
++++ b/drivers/net/wireless/realtek/rtw88/ps.c
+@@ -10,6 +10,33 @@
+ #include "coex.h"
+ #include "debug.h"
+ 
++/*
++ * A USB chip is not powered off while its interface is idle. Each
++ * inactive power save (IPS) round trip powers the MAC off and, when the
++ * interface leaves idle, on again with a full firmware download. On the
++ * RTL8821CU of the ARK1668 boxes the chip sometimes stopped
++ * answering every USB transfer right after the power-on sequence set
++ * APFM_ONMAC (register 0x05 bit 0), and only a power cut brought it back:
++ * once at the first interface start, once when hostapd's access point left
++ * idle ("failed to leave ips state", 2026-12-18). Skipping IPS removes the
++ * power-on at every idle exit (the access point's start, a hostapd restart);
++ * the chip stays on from the interface's start to its stop. The firmware
++ * recovery still powers the chip off and on. Idle power is no concern in a
++ * car. rtw88_core.ips_usb=1 restores the upstream behaviour.
++ */
++static bool rtw_ips_usb;
++module_param_named(ips_usb, rtw_ips_usb, bool, 0644);
++MODULE_PARM_DESC(ips_usb, "Power a USB chip off while its interface is idle (default: N, it stays on while the interface is up)");
++
++bool rtw_ips_allowed(struct rtw_dev *rtwdev)
++{
++	if (rtw_hci_type(rtwdev) != RTW_HCI_TYPE_USB || READ_ONCE(rtw_ips_usb))
++		return true;
++
++	dev_info_once(rtwdev->dev, "idle: the chip stays powered while the interface is up (rtw88_core.ips_usb=0)\n");
++	return false;
++}
++
+ static int rtw_ips_pwr_up(struct rtw_dev *rtwdev)
+ {
+ 	int ret;
+diff --git a/drivers/net/wireless/realtek/rtw88/ps.h b/drivers/net/wireless/realtek/rtw88/ps.h
+index 5ae83d252..e0f85b007 100644
+--- a/drivers/net/wireless/realtek/rtw88/ps.h
++++ b/drivers/net/wireless/realtek/rtw88/ps.h
+@@ -17,6 +17,7 @@
+ 
+ int rtw_enter_ips(struct rtw_dev *rtwdev);
+ int rtw_leave_ips(struct rtw_dev *rtwdev);
++bool rtw_ips_allowed(struct rtw_dev *rtwdev);
+ 
+ void rtw_power_mode_change(struct rtw_dev *rtwdev, bool enter);
+ void rtw_enter_lps(struct rtw_dev *rtwdev, u8 port_id);
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.c b/drivers/net/wireless/realtek/rtw88/usb.c
+index 681a876cf..11ae08043 100644
+--- a/drivers/net/wireless/realtek/rtw88/usb.c
++++ b/drivers/net/wireless/realtek/rtw88/usb.c
+@@ -66,9 +66,11 @@ static void rtw_usb_reg_sec(struct rtw_dev *rtwdev, u32 addr, __le32 *data)
+ 				 RTW_USB_CMD_REQ, RTW_USB_CMD_WRITE,
+ 				 t_reg, 0, data, t_len, 500);
+ 
++	/* a dead chip fails here thousands of times; the console is slow */
+ 	if (status != t_len && status != -ENODEV)
+-		rtw_err(rtwdev, "%s: reg 0x%x, usb write %u fail, status: %d\n",
+-			__func__, t_reg, t_len, status);
++		dev_err_ratelimited(rtwdev->dev,
++				    "%s: reg 0x%x, usb write %u fail, status: %d\n",
++				    __func__, t_reg, t_len, status);
+ }
+ 
+ static u32 rtw_usb_read(struct rtw_dev *rtwdev, u32 addr, u16 len)
+@@ -892,13 +894,40 @@ static int rtw_usb_setup(struct rtw_dev *rtwdev)
+ 	return 0;
+ }
+ 
++/*
++ * Receive only while the chip is powered. On the ARK1668 this chip can stop
++ * answering at power-on, and the first error is then on the bulk IN endpoint;
++ * the one power-on without a receive URB pending, at probe, has not failed.
++ * Called with rtwdev->mutex held, except on disconnect.
++ */
+ static int rtw_usb_start(struct rtw_dev *rtwdev)
+ {
++	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
++	int i;
++
++	/* at probe the chip is started before the receive work exists */
++	if (!rtwusb->rx_ready || rtwusb->rx_started)
++		return 0;
++
++	rtwusb->rx_started = true;
++	for (i = 0; i < RTW_USB_RXCB_NUM; i++)
++		rtw_usb_rx_resubmit(rtwusb, &rtwusb->rx_cb[i], GFP_KERNEL);
++
+ 	return 0;
+ }
+ 
+ static void rtw_usb_stop(struct rtw_dev *rtwdev)
+ {
++	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
++
++	if (!rtwusb->rx_started)
++		return;
++
++	rtwusb->rx_started = false;
++	rtw_usb_cancel_rx_bufs(rtwusb);
++	/* the retry work may have submitted one again */
++	cancel_work_sync(&rtwusb->rx_urb_work);
++	rtw_usb_cancel_rx_bufs(rtwusb);
+ }
+ 
+ static void rtw_usb_deep_ps(struct rtw_dev *rtwdev, bool enter)
+@@ -1057,13 +1086,13 @@ static int rtw_usb_init_rx(struct rtw_dev *rtwdev)
+ static void rtw_usb_setup_rx(struct rtw_dev *rtwdev)
+ {
+ 	struct rtw_usb *rtwusb = rtw_get_usb_priv(rtwdev);
+-	int i;
+ 
+-	for (i = 0; i < RTW_USB_RXCB_NUM; i++) {
+-		struct rx_usb_ctrl_block *rxcb = &rtwusb->rx_cb[i];
+-
+-		rtw_usb_rx_resubmit(rtwusb, rxcb, GFP_KERNEL);
+-	}
++	/* the interface may already be up, as rtw_register_hw() came first */
++	mutex_lock(&rtwdev->mutex);
++	rtwusb->rx_ready = true;
++	if (test_bit(RTW_FLAG_POWERON, rtwdev->flags))
++		rtw_usb_start(rtwdev);
++	mutex_unlock(&rtwdev->mutex);
+ }
+ 
+ static void rtw_usb_deinit_rx(struct rtw_dev *rtwdev)
+diff --git a/drivers/net/wireless/realtek/rtw88/usb.h b/drivers/net/wireless/realtek/rtw88/usb.h
+index 94ff21dd0..d72778711 100644
+--- a/drivers/net/wireless/realtek/rtw88/usb.h
++++ b/drivers/net/wireless/realtek/rtw88/usb.h
+@@ -90,6 +90,8 @@ struct rtw_usb {
+ 	struct sk_buff_head rx_free_queue;
+ 	struct work_struct rx_work;
+ 	struct work_struct rx_urb_work;
++	bool rx_ready;		/* set up at the end of probe */
++	bool rx_started;	/* the receive URBs are submitted */
+ };
+ 
+ static inline struct rtw_usb_tx_data *rtw_usb_get_tx_data(struct sk_buff *skb)

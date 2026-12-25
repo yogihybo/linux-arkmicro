@@ -264,3 +264,13 @@ UBOOT.BIN
 # build_uboot.sh / build_kernel.sh log output
 u-boot/build_uboot.log
 linux/build_kernel.log
+
+# kernel/: made by build_kernel.sh
+/kernel/linux-*
+/kernel/build/
+/kernel/modules/
+
+# left over from the 4.19 kernel, which used to be here
+/linux/
+/gpu/
+/compiled_modules/
