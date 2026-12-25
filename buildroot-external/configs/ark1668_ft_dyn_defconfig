@@ -132,12 +132,9 @@ BR2_PACKAGE_READLINE=y
 # host keys/sshd_config are reused as-is via `-f`.
 BR2_PACKAGE_OPENSSH=y
 
-# WiFi AP (replaces the static hostapd/wpa_supplicant path with dynamic
-# Buildroot-built ones)
-BR2_PACKAGE_OPENSSL=y
+# WiFi AP. wpa_supplicant isn't included: nothing joins other networks.
 BR2_PACKAGE_LIBNL=y
 BR2_PACKAGE_HOSTAPD=y
-BR2_PACKAGE_WPA_SUPPLICANT=y
 BR2_PACKAGE_IW=y
 BR2_PACKAGE_WIRELESS_TOOLS=y
 

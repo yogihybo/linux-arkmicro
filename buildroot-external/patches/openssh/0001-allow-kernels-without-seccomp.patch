@@ -1,0 +1,23 @@
+Allow logins on a kernel without seccomp
+
+Linux 4.19 for this box is built without CONFIG_SECCOMP. OpenSSH 7.9 went on
+with only its resource limits then; 10.6 ends every connection. Do what 7.9
+did. A kernel with seccomp still gets the full sandbox.
+
+--- a/sandbox-seccomp-filter.c	2026-12-24 18:24:42.530213953 +1100
++++ b/sandbox-seccomp-filter.c	2026-12-24 18:24:42.562197954 +1100
+@@ -566,8 +566,12 @@
+ 	if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == -1)
+ 		fatal_f("prctl(PR_SET_NO_NEW_PRIVS): %s", strerror(errno));
+ 	debug3_f("attaching seccomp filter program");
+-	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &preauth_program) == -1)
+-		fatal_f("prctl(PR_SET_SECCOMP): %s", strerror(errno));
++	if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &preauth_program) == -1) {
++		/* EINVAL: the kernel was built without it */
++		if (errno != EINVAL)
++			fatal_f("prctl(PR_SET_SECCOMP): %s", strerror(errno));
++		debug_f("no seccomp in this kernel, only resource limits");
++	}
+ }
+ 
+ #endif /* SANDBOX_SECCOMP_FILTER */

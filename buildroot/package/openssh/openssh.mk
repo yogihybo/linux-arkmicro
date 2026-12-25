@@ -4,15 +4,17 @@
 #
 ################################################################################
 
-OPENSSH_VERSION = 7.9p1
-OPENSSH_SITE = http://ftp.openbsd.org/pub/OpenBSD/OpenSSH/portable
+OPENSSH_VERSION = 10.6p2
+OPENSSH_SITE = https://cdn.openbsd.org/pub/OpenBSD/OpenSSH/portable
 OPENSSH_LICENSE = BSD-3-Clause, BSD-2-Clause, Public Domain
 OPENSSH_LICENSE_FILES = LICENCE
 OPENSSH_CONF_ENV = \
 	LD="$(TARGET_CC)" \
-	LDFLAGS="$(TARGET_CFLAGS)" \
-	LIBS=`$(PKG_CONFIG_HOST_BINARY) --static --libs openssl`
+	LDFLAGS="$(TARGET_CFLAGS)"
+# Built without OpenSSL: it has its own Ed25519, Curve25519, ChaCha20-Poly1305 and
+# AES-CTR. RSA and ECDSA keys don't work with this build; passwords and Ed25519 keys do.
 OPENSSH_CONF_OPTS = \
+	--without-openssl \
 	--sysconfdir=/etc/ssh \
 	--with-default-path=$(BR2_SYSTEM_DEFAULT_PATH) \
 	--disable-lastlog \
@@ -30,14 +32,7 @@ ifeq ($(BR2_TOOLCHAIN_SUPPORTS_PIE),)
 OPENSSH_CONF_OPTS += --without-pie
 endif
 
-OPENSSH_DEPENDENCIES = host-pkgconf zlib openssl
-
-ifeq ($(BR2_PACKAGE_CRYPTODEV_LINUX),y)
-OPENSSH_DEPENDENCIES += cryptodev-linux
-OPENSSH_CONF_OPTS += --with-ssl-engine
-else
-OPENSSH_CONF_OPTS += --without-ssl-engine
-endif
+OPENSSH_DEPENDENCIES = host-pkgconf zlib
 
 ifeq ($(BR2_PACKAGE_LINUX_PAM),y)
 define OPENSSH_INSTALL_PAM_CONF

@@ -77,8 +77,7 @@ linux-arkmicro/
 ## Dependencies
 
 These aren't in git. **`make setup` in the main repository downloads all of them,** checks the ones marked ✔
-against a fixed SHA-256, and makes the small changes some need. Its `tools/fetch_sources.sh` has the exact
-addresses, checksums and changes.
+against a fixed SHA-256. Its `tools/fetch_sources.sh` has the exact addresses and checksums.
 
 **Compilers,** in `buildroot-external/toolchain/`:
 
@@ -93,15 +92,19 @@ Buildroot. The build stops with "does not exist" if one is missing:
 
 | Package | Version | Used for | Licence |
 |---|---|---|---|
-| OpenSSL ✔ | 1.1.1w | SSH, and joining other Wi-Fi networks | OpenSSL and SSLeay |
 | D-Bus ✔ | 1.12.20 | Bluetooth | AFL-2.1 or GPL-2.0+ |
-| hostapd ✔ | 2.10 | The box's Wi-Fi network | BSD-3-Clause |
-| wpa_supplicant ✔ | 2.10 | Joining other Wi-Fi networks | BSD-3-Clause |
 | fakeroot ✔ | 1.31 | Building only, not in the image | GPL-3.0+ |
 
-OpenSSL 1.1.1 no longer gets public security fixes.
+**Updated in `buildroot/package/`,** so Buildroot downloads and checks them itself:
 
-**Everything else in the base system** (OpenSSH, ALSA, GLib and so on) is downloaded by Buildroot itself during
+| Package | Version | Used for | Licence |
+|---|---|---|---|
+| hostapd | 2.12.2 | The box's Wi-Fi network | BSD-3-Clause |
+| OpenSSH | 10.6p2 | SSH. Built without OpenSSL, so it accepts only Ed25519 keys and passwords | BSD |
+
+The base system has no OpenSSL. The Android Auto program brings its own, from the main repository.
+
+**Everything else in the base system** (ALSA, GLib and so on) is downloaded by Buildroot itself during
 the build, at the versions in `buildroot/package/`. For a full list with licences, run
 `make BR2_EXTERNAL=../buildroot-external legal-info` in `buildroot/`.
 
