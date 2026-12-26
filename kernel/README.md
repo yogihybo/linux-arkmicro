@@ -12,16 +12,17 @@ kernel.org, checks it, applies the patches and builds it.
 
 ## What works
 
-Tried in a car on 25 December 2026, on a Limcet P305 box:
+Tried in a car on 25 and 26 December 2026, on a Limcet P305 box:
 
 | Part | State |
 |---|---|
 | Start from USB, screen, touch, steering wheel and gear input | Works |
 | Wi-Fi access point (RTL8811CU, `rtw88`) | Works |
-| Bluetooth (RTL8761BTV, `hci_uart`) | Works from cold. After a restart without cutting the power the chip did not answer; the longer reset for that is untested |
+| Bluetooth (RTL8761BTV, `hci_uart`) | Works, also after a restart that keeps the power on (two out of two with the longer reset) |
 | Sound | Works |
 | H.264 video, with the open Hantro driver | Works |
-| Reversing camera | Compiled; not confirmed with 6.18 |
+| Factory reversing camera | Works. The car's microcontroller switches the picture, not Linux |
+| Aftermarket camera (`ark_dvr`) | Compiled; not confirmed |
 | Internal flash | Read-only unless unlocked at start-up. Writing is untested and can destroy the factory system |
 | Graphics processor (Vivante) | Not included; nothing here uses it |
 
